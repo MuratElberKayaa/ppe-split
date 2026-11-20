@@ -354,6 +354,7 @@ class CameraTelemetry:
             open_long = sum(1 for a in open_ages if a >= LONG_UNEVALUATED_SEC)
             out = {
                 "camera_id": self.camera_id,
+                "pid": os.getpid(),                        # FAZ 05: supervisor bu dosyayı yalnız bu süreçle eşler
                 "updated_at": _iso(self.wall()),
                 "process_uptime_sec": round(now - self.started_mono, 1),
                 "state": self.state, "state_for_sec": round(now - self.state_since, 1),

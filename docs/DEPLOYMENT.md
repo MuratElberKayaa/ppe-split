@@ -54,6 +54,29 @@ FAZ 7 outbox: `OUTBOX_ENABLED`, `OUTBOX_DIR`, `OUTBOX_MAX_BYTES`, `OUTBOX_MAX_IT
 Dedektör ve dashboard birlikte güncellenmelidir: yeni dedektör olayları `POST /ingest/events` ile gönderir; eski
 dashboard bu ucu tanımazsa olaylar düşürülmez, outbox'ta bekler (log: "/ingest/events ucunu tanımıyor").
 
+## Gözetimli çalıştırma (FAZ 05, isteğe bağlı)
+
+`python detector.py` ile doğrudan çalıştırma aynen geçerlidir. Çökme sonrası otomatik toparlanma isteniyorsa dedektör
+supervisor altında çalıştırılır (ek paket/yönetici yetkisi gerekmez; otomatik başlatma bu sürümde KURULMAZ):
+
+```powershell
+cd detector
+.venv\Scripts\python supervisor.py run              # dedektörü .venv yorumlayıcısıyla başlatır; Ctrl+C = kontrollü durdurma
+.venv\Scripts\python supervisor.py status           # supervisor / dedektör / kamera / teslim durumu, son kapanış nedeni
+.venv\Scripts\python supervisor.py stop             # başka pencereden kontrollü durdurma (yeniden başlatma tetiklemez)
+```
+
+- Çökme (crash, bellek) → üstel geri çekilmeyle (5 sn → 5 dk) yeniden başlatma; 15 dk'da 5 çökme → 30 dk bekleme,
+  tek deneme, 3 açılmadan sonra `fatal`. Model yok, outbox bozuk/kilitli, yapılandırma hatası → yeniden başlatılmaz
+  (`fatal`, operatör). Başlatmadan önce kullanılabilir RAM < 2048 MB ise bekler (`waiting_memory`).
+- Ana döngü 60 sn ilerlemezse veya bir kamera bağlıyken 300 sn kare işlenmezse kontrollü yeniden başlatma.
+  Kamera bağlantı kaybı, olay olmaması, hareketsizlik veya dashboard'a ulaşılamaması yeniden başlatma SEBEBİ DEĞİLDİR.
+- Durum ve geçmiş: `detector/run/supervisor.status.json`, `supervisor.events.jsonl`; dedektör çıktısı
+  `detector/run/detector.log`. Eşikler `supervisor.py run --help` (veya `SUPERVISOR_<AD>` ortam değişkeni).
+- Supervisor kapanınca (Görev Yöneticisi dahil) Windows dedektör ağacını da kapatır; yetim süreç kalmaz. Aynı outbox
+  klasörünü kullanan ikinci dedektör ve aynı `run` klasöründe ikinci supervisor reddedilir.
+- Ayrıntı ve üretime alma koşulları: `docs/productization/PHASE_05_SUPERVISOR_REPORT.md`.
+
 ## Kamera kimliği
 
 ```

@@ -1,0 +1,186 @@
+"""FAZ 05 test dublörü: detector.main() sözleşmesini (manifest, kamera health.json, outbox, durdurma isteği, çıkış
+kodları) torch/YOLO yüklemeden taklit eder. Kamera 'worker'ları GERÇEK alt süreçlerdir (supervisor'ın ağaç temizliği
+gerçekten sınanır). Her başlatma FAKE_PLAN listesindeki sıradaki seçenekleri kullanır (son eleman tekrarlanır).
+
+Seçenekler (sözlük): cams, exit_code (+exit_after), crash_after (+crash_code; os._exit, worker'lar yetim kalır),
+hang_main_after, ignore_stop, no_manifest, worker_mode ('ok' | 'stall_after:T' | 'freeze_after:T' | 'disconnect'),
+worker_exit_after (+worker_exit_code), fake_worker_pid, mem_mb, outbox (emit, send_timeout, worker_crash_after).
+Güvenlik ağı: her süreç FAKE_MAX_LIFETIME sn sonra kendiliğinden çıkar (test çökse bile süreç sızmaz)."""
+import json
+import multiprocessing as mp
+import os
+import sys
+import time
+import uuid
+from pathlib import Path
+
+DET = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(DET))
+import runstate  # noqa: E402
+
+MAX_LIFE = float(os.getenv("FAKE_MAX_LIFETIME", 60))
+T0 = time.monotonic()
+
+
+def _alive_budget():
+    if time.monotonic() - T0 > MAX_LIFE:
+        os._exit(99)
+
+
+def _outbox_dir() -> Path:
+    return Path(os.environ["OUTBOX_DIR"]).resolve()
+
+
+def _incarnation():
+    sd = Path(os.environ["FAKE_STATE_DIR"])
+    plan = json.loads(os.environ.get("FAKE_PLAN", "[{}]"))
+    counter = sd / "incarnation"
+    n = int(counter.read_text()) if counter.exists() else 0
+    counter.write_text(str(n + 1))
+    return plan[min(n, len(plan) - 1)], n, sd
+
+
+# ---------------------------------------------------------------- worker (kamera süreci)
+def worker(cid: str, opts: dict, inc_stop: str):
+    stop_file = runstate.stop_file()
+    ob_dir = _outbox_dir()
+    health = ob_dir / f"{cid}.health.json"
+    mode = opts.get("worker_mode", "ok")
+    kind, _, arg = mode.partition(":")
+    kind = kind.replace("_after", "")
+    arg = float(arg) if arg else 0.0
+    if opts.get("ignore_stop"):                          # donmuş dedektör: kamera süreçleri de durdurma isteğine uymaz
+        stop_file = None
+    sender = None
+    if opts.get("outbox"):
+        import outbox
+        ob = outbox.Outbox(outbox.path_for(cid, ob_dir), cid)
+        o = opts["outbox"]
+        if o.get("emit"):
+            run_id = str(uuid.uuid4())
+            evs = [{"event_id": str(uuid.uuid4()), "run_id": run_id, "incident_id": str(uuid.uuid4()),
+                    "camera_id": cid, "type": "start", "t": i} for i in range(o["emit"])]
+            ob.put_events(evs)                           # commit edildi: bundan sonra çökme olay kaybettirmez
+            (Path(os.environ["FAKE_STATE_DIR"]) / f"emitted_{cid}.json").write_text(
+                json.dumps([e["event_id"] for e in evs]))
+        sender = outbox.DurableSender(cid, cid, os.environ["FAKE_DASHBOARD_URL"], "", ob,
+                                      timeout=o.get("send_timeout", 1.0), backoff_base=0.05, backoff_max=0.3,
+                                      status_path=ob_dir / f"{cid}.status.json", status_every=0.2,
+                                      log=lambda m: None)
+        sender.start()
+    t_start = time.monotonic()
+    last_frame = time.monotonic()
+    state = "reconnecting" if kind == "disconnect" else "connected"
+    while True:
+        _alive_budget()
+        now = time.monotonic()
+        el = now - t_start
+        if (stop_file is not None and stop_file.exists()) or Path(inc_stop).exists():
+            if sender is not None:
+                sender.close(2.0)
+            runstate.write_json_atomic(health, _hdoc(cid, "stopped", 0.0, now - last_frame))
+            sys.exit(0)
+        ex = opts.get("worker_exit_after")
+        if ex is not None and el >= ex:
+            os._exit(int(opts.get("worker_exit_code", 1)))
+        wc = (opts.get("outbox") or {}).get("worker_crash_after")
+        if wc is not None and el >= wc:
+            os._exit(1)
+        if kind == "freeze" and el >= arg:
+            time.sleep(0.1)                              # süreç canlı ama sağlık dosyası artık güncellenmiyor
+            continue
+        if not (kind == "stall" and el >= arg):
+            last_frame = now
+        runstate.write_json_atomic(health, _hdoc(cid, state, el, now - last_frame))
+        time.sleep(0.1)
+
+
+def _hdoc(cid, state, state_for, lfa):
+    flags = ["camera_disconnected"] if state in ("reconnecting", "disconnected") else []
+    if state == "connected" and lfa >= 5:
+        flags.append("stalled")
+    return {"camera_id": cid, "pid": os.getpid(), "state": state, "state_for_sec": round(state_for, 2),
+            "last_frame_age_sec": round(lfa, 2) if state == "connected" else None, "flags": flags,
+            "counters": {"reconnect_attempts": 1 if state == "reconnecting" else 0}}
+
+
+# ---------------------------------------------------------------- ana süreç
+def main():
+    opts, n, sd = _incarnation()
+    (sd / f"env_{n}.json").write_text(json.dumps({"keys": sorted(os.environ), "argv": sys.argv[1:],
+                                                  "in_job": _in_job()}))
+    ballast = bytearray(int(opts.get("mem_mb", 0)) * 1024 * 1024)       # noqa: F841 — RSS ölçümü için
+    if "exit_code" in opts and not opts.get("exit_after"):
+        sys.exit(int(opts["exit_code"]))
+    ob_dir = _outbox_dir()
+    ob_dir.mkdir(parents=True, exist_ok=True)
+    inc_stop = str(sd / f"inc_stop_{n}")
+    cams = opts.get("cams", ["camA", "camB"])
+    ctx = mp.get_context("spawn")                     # gerçek dedektörle aynı topoloji (worker PID'i = os.getpid())
+    procs = {cid: ctx.Process(target=worker, args=(cid, opts, inc_stop), daemon=True) for cid in cams}
+    for p in procs.values():
+        p.start()
+    (sd / f"workers_{n}.json").write_text(json.dumps({c: p.pid for c, p in procs.items()}))
+    writer = None if opts.get("no_manifest") else runstate.RunStateWriter.from_env(ob_dir)
+    stop_file = runstate.stop_file()
+    t0 = time.monotonic()
+
+    def write(phase):
+        if writer is None:
+            return
+        ws = {}
+        for cid, p in procs.items():
+            code = _code(p)
+            ws[cid] = {"pid": opts.get("fake_worker_pid") or p.pid, "alive": code is None, "exitcode": code,
+                       "health_file": str(ob_dir / f"{cid}.health.json"),
+                       "status_file": str(ob_dir / f"{cid}.status.json")}
+        writer.write(ws, phase)
+
+    def stop_workers():
+        Path(inc_stop).write_text("x")
+        for p in procs.values():
+            p.join(5)
+            if p.is_alive():
+                p.terminate()
+
+    while True:
+        _alive_budget()
+        el = time.monotonic() - t0
+        if opts.get("crash_after") is not None and el >= opts["crash_after"]:
+            os._exit(int(opts.get("crash_code", 1)))      # ani ölüm: worker'lar yetim kalır
+        if opts.get("hang_main_after") is not None and el >= opts["hang_main_after"]:
+            while True:                                  # ana döngü dondu (süreç canlı, manifest güncellenmiyor)
+                _alive_budget()
+                time.sleep(0.2)
+        if opts.get("exit_after") is not None and el >= opts["exit_after"]:
+            stop_workers()
+            sys.exit(int(opts.get("exit_code", 0)))
+        if stop_file is not None and stop_file.exists() and not opts.get("ignore_stop"):
+            write("stopping")
+            stop_workers()
+            write("exited")
+            sys.exit(0)
+        codes = {c: _code(p) for c, p in procs.items()}
+        if any(c not in (None, 0) for c in codes.values()):  # supervisor modu fail-fast (detector._watch ile aynı)
+            write("stopping")
+            stop_workers()
+            sys.exit(runstate.EXIT_WORKER_FAILED)
+        if all(c == 0 for c in codes.values()):
+            sys.exit(0)
+        write("running")
+        time.sleep(0.1)
+
+
+def _code(p):
+    return None if p.is_alive() else p.exitcode
+
+
+def _in_job() -> bool:
+    if os.name != "nt":
+        return False
+    import procutil
+    return procutil.current_process_in_job()
+
+
+if __name__ == "__main__":
+    main()

@@ -59,6 +59,9 @@ backups/
 # ---- Dedektör kalıcı outbox (olay + snapshot görüntüsü içerir; pushlanmaz) ----
 detector/outbox/
 
+# ---- FAZ 05 supervisor çalışma klasörü (durum, olay geçmişi, dedektör çıktısı; pushlanmaz) ----
+detector/run/
+
 # ---- FAZ 8 model değerlendirme: veri kümeleri, etiketler ve çıktılar (görüntü içerir; pushlanmaz) ----
 detector/evaluation/datasets/
 detector/evaluation/output/

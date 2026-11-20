@@ -44,6 +44,7 @@ import detector_env
 import outbox as outbox_mod
 import ppe_core as core
 import protocol
+import runstate
 import telemetry
 
 MODEL_PATH = os.getenv("MODEL_PATH", "models/best.pt")
@@ -413,14 +414,16 @@ def stream_worker(cid, name, source, delay, stop):
     sender = _make_sender(cid, name)
     if sender is None:                           # outbox kilitli/bozuk: bu kamera başlatılmaz (diğerleri sürer)
         tel.open_failed("outbox_unavailable")
-        return
+        # FAZ 05: çıkış kodu nedeni taşır (supervisor bunu yeniden başlatılamaz 'fatal' sayar; önceden 0'dı)
+        raise SystemExit(_SENDER_FAILURES.get(cid, runstate.EXIT_OUTBOX))
     sender.start()
     try:
         try:
             model = YOLO(MODEL_PATH)             # her süreç kendi modelini yükler (takip durumu ayrı kalır)
         except Exception as exc:                 # noqa: BLE001
             print(f"[{cid}] Model yüklenemedi: {exc}", flush=True)
-            return
+            # FAZ 05: model yok/bozuk = fatal (sonsuz yeniden başlatma yok); bellek yetersizliği = resource
+            raise SystemExit(runstate.model_error_code(MODEL_PATH, exc)) from None
         loop_no, failures = 0, 0
         while not stop.is_set():
             loop_no += 1
@@ -468,6 +471,9 @@ def stream_worker(cid, name, source, delay, stop):
                   f"atılan ongoing {st.get('evicted_ongoing', 0)}", flush=True)
 
 
+_SENDER_FAILURES = {}        # FAZ 05: kamera -> outbox açılamadığında süreç çıkış kodu (çakışma / bozuk)
+
+
 def _make_sender(cid, name):
     """Varsayılan: kalıcı outbox (FAZ 7). OUTBOX_ENABLED=0 -> eski bellek içi Sender (olaylar çökmede kaybolur)."""
     if not OUTBOX_ENABLED:
@@ -476,6 +482,8 @@ def _make_sender(cid, name):
         ob = outbox_mod.Outbox(outbox_mod.path_for(cid), cid, max_bytes=OUTBOX_MAX_BYTES, max_items=OUTBOX_MAX_ITEMS,
                                high_watermark=OUTBOX_HIGH_WATERMARK)
     except outbox_mod.OutboxError as exc:
+        _SENDER_FAILURES[cid] = (runstate.EXIT_CONFLICT if isinstance(exc, outbox_mod.OutboxLocked)
+                                 else runstate.EXIT_OUTBOX)
         print(f"[{cid}] HATA: outbox açılamadı — bu kamera BAŞLATILMADI. {exc}. Dosyayı silmeyin; "
               f"docs/OUTBOX.md 'Kurtarma' adımlarını izleyin.", flush=True)
         return None
@@ -499,37 +507,119 @@ def main():
           f"Kaynak sayısı: {len(sources)}", flush=True)
     for cid, name, src in sources:
         print(f"  {cid}: {name}  <-  {protocol.redact_source(src)}", flush=True)
+    if not runstate.wait_for_job():              # FAZ 05: yalnız supervisor altında (Windows Job Object ataması)
+        print("UYARI: supervisor Job Object ataması doğrulanamadı; devam ediliyor.", flush=True)
+    lock = _instance_lock()
+    if lock is None:
+        print(f"HATA: bu outbox klasörünü kullanan başka bir dedektör zaten çalışıyor "
+              f"({outbox_mod.default_dir()}); ikinci örnek başlatılmadı.", flush=True)
+        return runstate.EXIT_CONFLICT
 
-    ctx = mp.get_context("spawn")
-    stop = ctx.Event()                           # kontrollü kapanış: süreçler run'ı 'interrupted' bitirip boşaltır
-    stagger = float(os.getenv("START_DELAY", 2.0))   # GPU/model yükleri aynı anda başlamasın
-    procs = {}
-    for i, (cid, name, src) in enumerate(sources):
-        p = ctx.Process(target=stream_worker, args=(cid, name, src, i * stagger, stop), daemon=True)
-        p.start()
-        procs[cid] = p
+    try:
+        ctx = mp.get_context("spawn")
+        stop = ctx.Event()                       # kontrollü kapanış: süreçler run'ı 'interrupted' bitirip boşaltır
+        stagger = float(os.getenv("START_DELAY", 2.0))   # GPU/model yükleri aynı anda başlamasın
+        procs = {}
+        for i, (cid, name, src) in enumerate(sources):
+            p = ctx.Process(target=stream_worker, args=(cid, name, src, i * stagger, stop), daemon=True)
+            p.start()
+            procs[cid] = p
+        state = runstate.RunStateWriter.from_env(outbox_mod.default_dir().resolve())
+        return _watch(procs, stop, state, runstate.supervised())
+    finally:
+        if lock is not True:
+            lock.release()
 
-    reported = set()
+
+def _instance_lock():
+    """FAZ 05: aynı OUTBOX_DIR'i kullanan ikinci dedektör ana süreci reddedilir. Kamera başına outbox kilidi aynı
+    kamerayı zaten korur; bu kilit OUTBOX_ENABLED=0 iken ve kimliği değişmiş kamera için de çift işlemeyi önler.
+    Farklı OUTBOX_DIR'li izole test dedektörleri etkilenmez. DETECTOR_INSTANCE_LOCK=0 kapatır.
+    Döner: tutulan kilit, kapalıysa True, başka süreç tutuyorsa None."""
+    if os.getenv("DETECTOR_INSTANCE_LOCK", "1") == "0":
+        return True
+    d = outbox_mod.default_dir()
+    if not d.exists():                           # Outbox() ile aynı kural: yeni klasör yalnız kullanıcıya açık
+        d.mkdir(parents=True, exist_ok=True)
+        outbox_mod.restrict_dir(d)
+    lock = runstate.InstanceLock(d / "detector.lock")
+    return lock if lock.acquire() else None
+
+
+def _worker_files(cid) -> dict:
+    p = outbox_mod.path_for(cid).resolve()
+    return {"health_file": str(p.with_suffix(".health.json")), "status_file": str(p.with_suffix(".status.json"))}
+
+
+def _write_state(state, procs, files, phase):
+    if state is None:
+        return
+    workers = {}
+    for cid, p in procs.items():
+        alive = p.is_alive()
+        workers[cid] = {"pid": p.pid, "alive": alive, "exitcode": None if alive else p.exitcode, **files[cid]}
+    state.write(workers, phase)
+
+
+def _shutdown(procs, stop):
+    stop.set()
+    deadline = time.time() + DRAIN_TIMEOUT + SEND_TIMEOUT + 5
+    for p in procs.values():
+        p.join(max(0.0, deadline - time.time()))
+
+
+def _watch(procs, stop, state=None, supervised=False, sleep=time.sleep) -> int:
+    """Ana süreç döngüsü. Doğrudan çalıştırmada (supervisor yok) davranış öncekiyle aynıdır: biten kamera süreci
+    loglanır, diğerleri sürer; Ctrl+C kontrollü kapanış. Supervisor altında ek olarak (FAZ 05):
+      - ~1 sn'de bir manifest (ana döngü kalp atışı; kamera PID'leri ve sağlık dosyası yolları),
+      - durdurma isteği dosyası -> Ctrl+C ile AYNI kapanış yolu (run 'interrupted', outbox boşaltılır),
+      - fail-fast: kamera süreci çöker veya bellek yetersizliğinden ölürse diğerleri kontrollü durdurulur ve
+        yeniden başlatılabilir kodla çıkılır (supervisor tüm dedektörü temiz başlatır). Fatal nedenli (model yok,
+        outbox bozuk/kilitli) kamera çıkışında diğer kameralar sürer; kamera supervisor durumunda 'failed' görünür.
+    Döner: süreç çıkış kodu (runstate.EXIT_*; kullanıcı/supervisor durdurması 0)."""
+    reported, failfast, requested = {}, None, False
+    stop_path = runstate.stop_file()
+    files = {cid: _worker_files(cid) for cid in procs} if state is not None else {}
     try:
         while any(p.is_alive() for p in procs.values()):
             for cid, p in procs.items():
                 if not p.is_alive() and cid not in reported:
-                    reported.add(cid)
+                    reported[cid] = p.exitcode
                     print(f"[{cid}] süreç sona erdi (çıkış kodu {p.exitcode})", flush=True)
-            time.sleep(1)
+                    cls, why = runstate.classify_exit(p.exitcode)
+                    if supervised and failfast is None and cls in ("crash", "resource"):
+                        failfast = runstate.EXIT_RESOURCE if cls == "resource" else runstate.EXIT_WORKER_FAILED
+                        print(f"[{cid}] supervisor modu: kamera süreci beklenmedik biçimde kapandı ({why}); diğer "
+                              f"kameralar kontrollü durdurulup dedektör yeniden başlatılacak", flush=True)
+            if runstate.stop_requested(stop_path):
+                requested = True
+                print(f"Durdurma isteği alındı (supervisor); bekleyen olaylar en fazla {DRAIN_TIMEOUT:.0f} sn "
+                      f"gönderilmeye çalışılır", flush=True)
+            if requested or failfast is not None:
+                _write_state(state, procs, files, "stopping")
+                _shutdown(procs, stop)
+                break
+            _write_state(state, procs, files, "running")
+            sleep(1)
     except KeyboardInterrupt:
+        requested = True
         print(f"Durduruluyor… (bekleyen olaylar en fazla {DRAIN_TIMEOUT:.0f} sn gönderilmeye çalışılır)", flush=True)
-        stop.set()
-        deadline = time.time() + DRAIN_TIMEOUT + SEND_TIMEOUT + 5
-        for p in procs.values():
-            p.join(max(0.0, deadline - time.time()))
+        _write_state(state, procs, files, "stopping")
+        _shutdown(procs, stop)
     finally:
         for cid, p in procs.items():
             if p.is_alive():
                 print(f"[{cid}] süreç zamanında kapanmadı; zorla sonlandırılıyor (bellekteki olaylar kaybolabilir)",
                       flush=True)
                 p.terminate()
+    for cid, p in procs.items():
+        if cid not in reported:
+            if p.exitcode is None:
+                p.join(5)
+            reported[cid] = p.exitcode
+    _write_state(state, procs, files, "exited")
+    return runstate.EXIT_OK if requested else runstate.aggregate_exit(reported, failfast)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

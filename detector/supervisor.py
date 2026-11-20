@@ -1,0 +1,796 @@
+"""PPE dedektör süreç gözetimi (FAZ 05). Kurulum gerektirmez: standart kütüphane + ctypes (psutil yalnız ölçüm).
+
+    python supervisor.py run [--python <venv python>] [ayarlar] [-- dedektör argümanları]
+    python supervisor.py status [--json]
+    python supervisor.py stop [--timeout 120]
+
+Ne yapar:
+  - Dedektörü (detector.py) doğru venv yorumlayıcısıyla, kabuk kullanmadan başlatır; Windows'ta Job Object'e alır
+    (sahiplik kanıtı; sonlandırma yalnız job üzerinden, PID ile ASLA). Bkz. procutil.py.
+  - Beklenmedik çıkışı sınıflandırır (runstate.classify_exit): crash/resource -> üstel geri çekilmeyle yeniden başlat;
+    fatal (yapılandırma, model yok, outbox bozuk, ikinci örnek) -> yeniden başlatmaz, görünür 'fatal' durumunda bekler.
+  - Devre kesici: kısa sürede çok çökme -> bekleme (cooldown), ardından tek deneme; o da çökerse yeniden açılır;
+    en fazla N açılmadan sonra 'fatal'. Sağlıklı geçen süre (stable_sec) sayaçları sıfırlar.
+  - Uygulama sağlığı süreç canlılığından AYRI değerlendirilir: ana döngü manifest'i, kamera health.json'ları,
+    outbox status.json'ları (yalnız bu oturuma ait olanlar). Kamera bağlantı kaybı, olay olmaması veya hareketsizlik
+    dedektör arızası SAYILMAZ; yalnız ana döngünün veya bir kamera hattının donması yeniden başlatma tetikler.
+  - Kullanıcı durdurması (stop komutu, Ctrl+C) kontrollü kapanıştır (dedektör run'ları 'interrupted' bitirir, outbox
+    boşaltılır); yeniden başlatma tetiklemez.
+  - Aynı çalışma klasöründe ikinci supervisor reddedilir (OS dosya kilidi).
+  - Durum: <run>/supervisor.status.json, olay geçmişi: <run>/supervisor.events.jsonl, dedektör çıktısı:
+    <run>/detector.log. Hiçbirine ortam değişkeni, argüman, kamera adresi veya token yazılmaz. Supervisor detector/.env
+    dosyasını OKUMAZ (dedektör kendi sürecinde okur; eski davranış).
+
+Üretimde otomatik başlatma (Görev Zamanlayıcı / Windows hizmeti) bu fazda KURULMAZ; bkz.
+docs/productization/PHASE_05_SUPERVISOR_REPORT.md §10."""
+import argparse
+import json
+import os
+import random
+import secrets
+import signal
+import sys
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+
+import procutil
+import runstate
+
+HERE = Path(__file__).resolve().parent
+MiB = 1024 * 1024
+
+
+# ---------------------------------------------------------------- yapılandırma
+@dataclass
+class Config:
+    detector_dir: Path = HERE
+    python: Path | None = None           # varsayılan: <detector_dir>/.venv/Scripts/python.exe (POSIX: bin/python)
+    entry: Path | None = None            # varsayılan: <detector_dir>/detector.py
+    args: list = field(default_factory=list)
+    run_dir: Path | None = None          # varsayılan: <detector_dir>/run (Git dışı)
+    # ---- ayarlanabilir eşikler (CLI --adı-tireli veya ortam SUPERVISOR_<ADI>) ----
+    poll_sec: float = 1.0
+    status_every_sec: float = 2.0
+    graceful_timeout_sec: float = 45.0   # dedektör kapanışı: DRAIN 10 + SEND 5 + 5 sn join + pay
+    backoff_base_sec: float = 5.0
+    backoff_max_sec: float = 300.0
+    backoff_factor: float = 2.0
+    backoff_jitter: float = 0.2
+    stable_sec: float = 600.0            # bu kadar sağlıklı çalışan oturum sonrası sayaçlar sıfırlanır
+    breaker_failures: int = 5            # pencere içinde bu kadar başarısızlık -> devre açılır
+    breaker_window_sec: float = 900.0
+    breaker_cooldown_sec: float = 1800.0
+    breaker_max_trips: int = 3           # daha fazla açılma -> fatal (operatör gerekir)
+    resource_backoff_min_sec: float = 60.0
+    min_available_mb: float = 2048.0     # başlatmadan önce kullanılabilir RAM (0 = kapalı)
+    memory_recheck_sec: float = 30.0
+    startup_grace_sec: float = 180.0     # bu süre dolmadan sağlık eksikliği hata sayılmaz (model yükleme)
+    manifest_stale_sec: float = 60.0     # ana döngü bu kadar ilerlemezse: yanıt vermiyor
+    health_stale_sec: float = 90.0       # kamera sağlık dosyası bu kadar güncellenmezse: yanıt vermiyor
+    hang_sec: float = 300.0              # kaynak bağlı ama bu kadar süredir kare işlenmiyor: hat dondu
+    restart_on_hang: bool = True
+    camera_down_critical_sec: float = 600.0
+    fatal_reminder_sec: float = 600.0
+    log_max_bytes: int = 20 * MiB
+    log_keep: int = 3
+    history_max: int = 50
+
+    def resolve(self) -> "Config":
+        self.detector_dir = Path(self.detector_dir).resolve()
+        if self.python is None:
+            sub = ("Scripts", "python.exe") if os.name == "nt" else ("bin", "python")
+            self.python = self.detector_dir / ".venv" / sub[0] / sub[1]
+        self.python = Path(self.python)
+        self.entry = Path(self.entry) if self.entry else self.detector_dir / "detector.py"
+        self.run_dir = Path(self.run_dir) if self.run_dir else self.detector_dir / "run"
+        return self
+
+
+TUNABLE = [f for f in fields(Config) if f.name not in ("detector_dir", "python", "entry", "args", "run_dir")]
+
+
+def _parse_bool(v) -> bool:
+    return str(v).strip().lower() in ("1", "true", "yes", "on", "evet")
+
+
+def config_from_env(cfg: Config, environ=None) -> Config:
+    environ = os.environ if environ is None else environ
+    for f in TUNABLE:
+        v = environ.get(f"SUPERVISOR_{f.name.upper()}")
+        if v is not None and v.strip():
+            setattr(cfg, f.name, _parse_bool(v) if f.type in (bool, "bool") else type(getattr(cfg, f.name))(v))
+    return cfg
+
+
+# ---------------------------------------------------------------- yeniden başlatma politikası
+@dataclass
+class Decision:
+    action: str            # restart | open | fatal
+    delay: float | None
+    reason: str
+
+
+class RestartPolicy:
+    """Saf karar mantığı (saat dışarıdan verilir; testte sahte saat). Başarısızlık türleri: crash, resource, hang
+    (yeniden başlatılabilir) ve fatal (asla otomatik yeniden başlatılmaz)."""
+
+    def __init__(self, cfg: Config, rng=None):
+        self.cfg, self.rng = cfg, rng or random.Random()
+        self.recent: deque = deque()
+        self.consecutive = self.trips = self.total_failures = 0
+        self.half_open = False
+
+    def mark_stable(self) -> None:
+        self.recent.clear()
+        self.consecutive = self.trips = 0
+        self.half_open = False
+
+    def backoff(self, n: int) -> float:
+        c = self.cfg
+        base = min(c.backoff_max_sec, c.backoff_base_sec * c.backoff_factor ** max(0, n - 1))
+        return round(base * self.rng.uniform(1 - c.backoff_jitter, 1 + c.backoff_jitter), 2)
+
+    def on_failure(self, now: float, kind: str, uptime: float, reason: str) -> Decision:
+        c = self.cfg
+        if kind == "fatal":
+            return Decision("fatal", None, reason)
+        if uptime >= c.stable_sec:                      # uzun ve sağlıklı çalışmış oturum: geçmiş temizlenir
+            self.mark_stable()
+        self.total_failures += 1
+        self.consecutive += 1
+        self.recent.append(now)
+        while self.recent and now - self.recent[0] > c.breaker_window_sec:
+            self.recent.popleft()
+        if self.half_open or len(self.recent) >= c.breaker_failures:
+            self.trips += 1
+            self.recent.clear()
+            if self.trips > c.breaker_max_trips:
+                return Decision("fatal", None, "restart_storm")
+            self.half_open = True                       # cooldown sonrası tek deneme; çökerse hemen yeniden açılır
+            return Decision("open", c.breaker_cooldown_sec, reason)
+        delay = self.backoff(self.consecutive)
+        if kind == "resource":
+            delay = max(delay, c.resource_backoff_min_sec)
+        return Decision("restart", delay, reason)
+
+    def snapshot(self) -> dict:
+        return {"consecutive_failures": self.consecutive, "failures_in_window": len(self.recent),
+                "trips": self.trips, "half_open": self.half_open, "total_failures": self.total_failures}
+
+
+# ---------------------------------------------------------------- sağlık
+OK, INFO, DEGRADED, CRITICAL = "ok", "info", "degraded", "critical"
+SIGNAL_FLAGS = ("no_signal", "frozen", "lagging", "stalled")
+
+
+class HealthMonitor:
+    """Tek dedektör oturumunun uygulama ve kamera sağlığı.
+
+    Oturum bağlama (eski oturum durumu yeni oturuma taşınmaz): manifest yalnız bu başlatmanın rastgele oturum kimliği
+    ile VE yazan süreç bizim job'umuzun/süreç grubumuzun üyesiyse; kamera health.json yalnız manifest'teki o kameranın
+    süreç PID'i ile; outbox status.json yalnız oturum başladıktan sonra değişmişse kabul edilir. Tazelik, dosyanın
+    DEĞİŞTİĞİNİN supervisor'ın monotonic saatiyle gözlenmesidir (dosyadaki zaman damgasına güvenilmez).
+    Not: Windows'ta venv python.exe bir başlatıcıdır; asıl yorumlayıcı onun ALT sürecidir. Bu yüzden manifest'teki
+    dedektör PID'i Popen PID'iyle değil, job üyeliğiyle doğrulanır."""
+
+    def __init__(self, cfg: Config, session: str, started_mono: float, started_wall: float, state_file: Path,
+                 member_check=None):
+        self.cfg, self.session = cfg, session
+        self.started_mono, self.started_wall, self.state_file = started_mono, started_wall, state_file
+        self.member_check = member_check or (lambda pid: True)
+        self.verified_pid = None
+        self.manifest, self.manifest_seq, self.manifest_change = None, None, None
+        self.cams: dict = {}
+
+    def rearm(self, now: float) -> None:
+        """Sistem uykusu/askıya alma sonrası: tüm gözlem saatleri şimdiye çekilir (uykudaki süre 'donma' sayılmaz)."""
+        if self.manifest_change is not None:
+            self.manifest_change = now
+        for c in self.cams.values():
+            for k in ("changed", "status_changed"):
+                if c.get(k) is not None:
+                    c[k] = now
+
+    def poll(self, now: float, wall: float) -> None:
+        m = runstate.read_json(self.state_file)
+        if m and m.get("session") == self.session and m.get("detector_pid") != self.verified_pid:
+            if isinstance(m.get("detector_pid"), int) and self.member_check(m["detector_pid"]):
+                self.verified_pid = m["detector_pid"]          # oturum başına bir kez doğrulanır
+            else:
+                m = None
+        if m and m.get("session") == self.session and m.get("detector_pid") == self.verified_pid:
+            if m.get("seq") != self.manifest_seq:
+                self.manifest_seq, self.manifest_change = m.get("seq"), now
+            self.manifest = m
+        workers = (self.manifest or {}).get("workers") or {}
+        for cid, w in workers.items():
+            c = self.cams.setdefault(cid, {"stamp": None, "changed": None, "doc": None, "status_stamp": None,
+                                           "status_changed": None, "status": None, "events_sent": None,
+                                           "last_event_at": None})
+            hp = Path(w["health_file"]) if w.get("health_file") else None
+            st = runstate.file_stamp(hp)
+            if st is not None and st != c["stamp"]:
+                doc = runstate.read_json(hp)
+                if doc is not None and w.get("pid") is not None and doc.get("pid") == w.get("pid"):
+                    c["stamp"], c["changed"], c["doc"] = st, now, doc
+            sp = Path(w["status_file"]) if w.get("status_file") else None
+            st = runstate.file_stamp(sp)
+            if st is not None and st != c["status_stamp"] and st[0] / 1e9 >= self.started_wall - 1:
+                doc = runstate.read_json(sp)
+                if doc is not None and doc.get("camera_id") == cid:
+                    c["status_stamp"], c["status_changed"], c["status"] = st, now, doc
+                    sent = doc.get("events_sent")
+                    if sent is not None and c["events_sent"] is not None and sent > c["events_sent"]:
+                        c["last_event_at"] = wall
+                    c["events_sent"] = sent
+
+    # ------------------------------------------------ değerlendirme
+    def evaluate(self, now: float, wall: float) -> dict:
+        cfg = self.cfg
+        uptime = now - self.started_mono
+        grace = uptime < cfg.startup_grace_sec
+        critical, degraded, action = [], [], None
+        if self.manifest is None:
+            main_state = "starting" if grace else "unknown"
+            if not grace:
+                degraded.append("run_state_missing")      # doğrulanamayan durum asla 'ok' sayılmaz
+            main_age = None
+        else:
+            main_age = round(now - self.manifest_change, 1)
+            if self.manifest.get("phase") == "stopping":
+                main_state = "stopping"
+            elif main_age >= cfg.manifest_stale_sec:
+                main_state = "unresponsive"
+                critical.append("main_loop_unresponsive")
+                action = "main_loop_unresponsive"
+            else:
+                main_state = "running"
+        cams, starting = {}, main_state == "starting"
+        for cid, w in ((self.manifest or {}).get("workers") or {}).items():
+            cam = self._camera(cid, w, now, wall, grace)
+            cams[cid] = cam
+            if cam["severity"] == CRITICAL:
+                critical.append(f"{cid}:{cam['state']}")
+            elif cam["severity"] == DEGRADED:
+                degraded.append(f"{cid}:{cam['state']}")
+            if cam["state"] in ("starting", "waiting_first_frame"):
+                starting = True
+            if cam.pop("_restart", False) and action is None:
+                action = f"{cid}:{cam['state']}"
+        if self.manifest is not None and not cams and not grace:
+            degraded.append("no_cameras")
+        state = CRITICAL if critical else DEGRADED if degraded else "starting" if starting else OK
+        return {"state": state, "critical": critical, "degraded": degraded,
+                "action": action if (action and cfg.restart_on_hang) else None, "detected": action,
+                "main_loop": {"state": main_state, "last_progress_age_sec": main_age,
+                              "last_heartbeat_at": (self.manifest or {}).get("updated_at")},
+                "cameras": cams}
+
+    def _camera(self, cid, w, now, wall, grace) -> dict:
+        cfg = self.cfg
+        c = self.cams.get(cid) or {}
+        out = {"state": "unknown", "severity": DEGRADED, "reason": None, "last_frame_age_sec": None,
+               "last_inference_at": None, "flags": [], "reconnects": None, "delivery": self._delivery(c),
+               "last_event_delivered_at": c.get("last_event_at")}
+        if out["delivery"]["state"] not in ("ok", "unknown"):
+            out["flags"].append("delivery_" + out["delivery"]["state"])
+        if not w.get("alive"):
+            cls, reason = runstate.classify_exit(w.get("exitcode"))
+            out["reason"] = reason
+            if cls == "ok":
+                out.update(state="ended", severity=INFO)
+            elif cls == "fatal":
+                out.update(state="failed", severity=CRITICAL)
+            else:
+                out.update(state="dead", severity=CRITICAL)
+            return out
+        doc = c.get("doc")
+        if doc is None:                                 # hiç sağlık verisi yok: doğrulanamaz -> 'ok' DEĞİL
+            if grace:
+                out.update(state="starting", severity=INFO)
+            else:
+                out.update(state="no_health", reason="health_file_missing")
+            return out
+        h_age = now - c["changed"]
+        st, flags = doc.get("state"), [f for f in (doc.get("flags") or []) if f in SIGNAL_FLAGS]
+        out["flags"] = flags + out["flags"]
+        out["reconnects"] = (doc.get("counters") or {}).get("reconnect_attempts")
+        if h_age >= cfg.health_stale_sec:
+            out.update(state="unresponsive", severity=CRITICAL, reason=f"health_not_updated_{int(h_age)}s",
+                       _restart=True)
+            return out
+        lfa = doc.get("last_frame_age_sec")
+        lfa_now = None if lfa is None else round(lfa + h_age, 1)
+        out["last_frame_age_sec"] = lfa_now
+        if lfa_now is not None:
+            out["last_inference_at"] = runstate._iso(wall - lfa_now)
+        in_state = (doc.get("state_for_sec") or 0) + h_age
+        if st == "connected":
+            if lfa_now is None:
+                if in_state >= cfg.hang_sec:
+                    out.update(state="hung", severity=CRITICAL, reason="no_first_frame", _restart=True)
+                else:
+                    out.update(state="waiting_first_frame", severity=INFO)
+            elif lfa_now >= cfg.hang_sec:
+                out.update(state="hung", severity=CRITICAL, reason="no_frames_while_connected", _restart=True)
+            elif "stalled" in flags:
+                out.update(state="stalled", severity=DEGRADED)
+            else:
+                out.update(state="ok", severity=DEGRADED if (flags or out["flags"]) else OK)
+        elif st in ("reconnecting", "disconnected"):     # bağlantı kaybı: kamera sorunu, dedektör arızası DEĞİL
+            out.update(state="camera_unavailable", reason=st,
+                       severity=CRITICAL if in_state >= cfg.camera_down_critical_sec else DEGRADED)
+        elif st == "starting":
+            if in_state >= cfg.hang_sec and not grace:
+                out.update(state="hung", severity=CRITICAL, reason="stuck_starting", _restart=True)
+            else:
+                out.update(state="starting", severity=INFO)
+        elif st in ("ended", "stopped"):
+            out.update(state=st, severity=INFO)
+        else:
+            out.update(state="unknown", reason="unknown_state")
+        return out
+
+    @staticmethod
+    def _delivery(c: dict) -> dict:
+        s = c.get("status")
+        if s is None:
+            return {"state": "unknown"}
+        warnings = [w for w in (s.get("warnings") or []) if isinstance(w, str)]
+        state = s.get("state") if s.get("state") in ("ok", "backoff", "paused_auth", "paused_incompatible") \
+            else "unknown"
+        if state == "ok" and warnings:
+            state = "warning"
+        return {"state": state, "pending": s.get("pending_count"),
+                "oldest_pending_age_sec": s.get("oldest_pending_age_sec"),
+                "dead_letters": s.get("dead_letter_count"), "quarantine": s.get("quarantine_count"),
+                "warnings": warnings}
+
+
+# ---------------------------------------------------------------- supervisor
+class Supervisor:
+    def __init__(self, cfg: Config, *, mem_probe=procutil.available_memory_bytes, out=None, rng=None):
+        self.cfg = cfg.resolve()
+        rd = self.cfg.run_dir
+        self.paths = {"lock": rd / "supervisor.lock", "status": rd / "supervisor.status.json",
+                      "events": rd / "supervisor.events.jsonl", "stop": rd / "supervisor.stop",
+                      "det_stop": rd / "detector.stop", "det_state": rd / "detector.state.json",
+                      "det_log": rd / "detector.log"}
+        self.mem_probe, self._out = mem_probe, out or (lambda s: print(s, flush=True))
+        self.policy = RestartPolicy(self.cfg, rng)
+        self.lock = runstate.InstanceLock(self.paths["lock"])
+        self.state, self.reason = "starting", None
+        self.child, self.health, self.session = None, None, None
+        self.starts = self.restarts = 0
+        self.last_exit = self.last_restart_at = self.last_critical = None
+        self.next_start = 0.0
+        self.history: deque = deque(maxlen=self.cfg.history_max)
+        self.last_eval: dict = {}
+        self._stop = threading.Event()
+        self._requested = None             # bu supervisor'ın istediği kapanışın nedeni (user_stop | hang:...)
+        self._forced = False
+        self._stable_marked = False
+        self._last_reminder = 0.0
+        self._res = {"supervisor_rss_mb": None, "detector_tree_rss_mb": None, "detector_processes": None,
+                     "available_mb": None}
+        self._res_at = -1e9
+        self.started_at = runstate._iso(time.time())
+
+    # ------------------------------------------------ dış arayüz
+    def request_stop(self) -> None:
+        self._stop.set()
+
+    def run(self) -> int:
+        rd = self.cfg.run_dir
+        created = not rd.exists()
+        rd.mkdir(parents=True, exist_ok=True)
+        if created:                                      # durum/log: yalnız kullanıcı (+SYSTEM, Administrators)
+            procutil.restrict_dir(rd)                    # başarısızlık engelleyici değil (outbox ile aynı kural)
+        if not self.lock.acquire():
+            self._out(f"HATA: {rd} için başka bir supervisor zaten çalışıyor; ikinci örnek başlatılmadı.")
+            return runstate.EXIT_CONFLICT
+        try:
+            self._install_signals()
+            for k in ("stop", "det_stop"):              # önceki oturumdan kalan durdurma isteği yeni oturumu durdurmasın
+                _unlink(self.paths[k])
+            _rotate(self.paths["events"], self.cfg.log_max_bytes, self.cfg.log_keep)
+            self._event("supervisor_start", pid=os.getpid(), args_count=len(self.cfg.args),
+                        restart_on_hang=self.cfg.restart_on_hang)
+            problem = self._preflight()
+            if problem:
+                self._fatal(problem)
+                self._write_status()
+                return runstate.EXIT_CONFIG
+            return self._loop()
+        finally:
+            if self.child is not None:                   # beklenmedik istisna: ağaç sahipsiz kalmasın
+                self.child.terminate_tree()
+                self.child.close()
+                self.child = None
+            self._write_status()
+            self.lock.release()
+
+    # ------------------------------------------------ döngü
+    def _loop(self) -> int:
+        cfg = self.cfg
+        last, last_status = time.monotonic(), -1e9
+        while True:
+            now = time.monotonic()
+            gap, last = now - last, now
+            if gap > max(30.0, 10 * cfg.poll_sec) and self.health is not None:
+                self.health.rearm(now)                   # uyku/askı: geçen süre donma sayılmaz
+                self._event("clock_gap", gap_sec=round(gap, 1))
+            if self._stop.is_set() or self.paths["stop"].exists():
+                self._shutdown()
+                return 0
+            if self.child is not None:
+                code = self.child.poll()
+                if code is not None:
+                    self._on_exit(code)
+                else:
+                    self._check_health(now)
+            elif self.state == "completed":
+                self._write_status()
+                return 0
+            elif self.state == "fatal":
+                if now - self._last_reminder >= cfg.fatal_reminder_sec:
+                    self._last_reminder = now
+                    self._out(f"KRİTİK: dedektör çalışmıyor ({self.reason}); otomatik yeniden başlatma kapalı. "
+                              f"Sorunu giderip 'python supervisor.py stop' ve yeniden 'run' ile başlatın.")
+            elif now >= self.next_start:
+                self._try_start(now)
+            if now - last_status >= cfg.status_every_sec:
+                self._write_status()
+                last_status = now
+            self._stop.wait(cfg.poll_sec)
+
+    def _preflight(self) -> str | None:
+        c = self.cfg
+        if not c.python.is_file():
+            return "python_not_found"
+        if not c.entry.is_file():
+            return "entry_not_found"
+        return None
+
+    def _try_start(self, now: float) -> None:
+        avail = self.mem_probe()
+        need = self.cfg.min_available_mb * MiB
+        if need > 0 and avail is not None and avail < need:
+            first = self.state != "waiting_memory"
+            self.state, self.reason = "waiting_memory", "insufficient_memory"
+            self.next_start = now + self.cfg.memory_recheck_sec
+            if first:
+                self._event("memory_wait", available_mb=round(avail / MiB), required_mb=round(need / MiB))
+                self._out(f"UYARI: kullanılabilir bellek {avail / MiB:.0f} MB < {need / MiB:.0f} MB; dedektör "
+                          f"başlatılmıyor, {self.cfg.memory_recheck_sec:.0f} sn sonra yeniden denenecek.")
+            return
+        self._start_child(memory_gate="unavailable" if (need > 0 and avail is None) else "ok")
+
+    def _start_child(self, memory_gate: str) -> None:
+        c = self.cfg
+        self.session = secrets.token_hex(8)
+        _unlink(self.paths["det_stop"])
+        _rotate(self.paths["det_log"], c.log_max_bytes, c.log_keep)
+        env = dict(os.environ)
+        env.update(PPE_SUPERVISOR_SESSION=self.session, PPE_RUN_STATE_FILE=str(self.paths["det_state"]),
+                   PPE_STOP_FILE=str(self.paths["det_stop"]), PYTHONUNBUFFERED="1")
+        if os.name == "nt":
+            env["PPE_SUPERVISOR_JOB"] = "1"
+        argv = [str(c.python), str(c.entry), *[str(a) for a in c.args]]
+        try:
+            child = procutil.start_child(argv, cwd=str(c.detector_dir), env=env, log_path=self.paths["det_log"])
+        except (OSError, procutil.ProcError) as exc:
+            self._event("spawn_failed", error=type(exc).__name__)
+            self._fatal("spawn_failed")
+            return
+        self.child, self.starts = child, self.starts + 1
+        if self.starts > 1:
+            self.restarts += 1
+            self.last_restart_at = runstate._iso(time.time())
+        self.health = HealthMonitor(c, self.session, child.started_mono, child.started_wall, self.paths["det_state"],
+                                    member_check=lambda pid, ch=child: pid in ch.members())
+        self._requested, self._forced, self._stable_marked = None, False, False
+        self.state, self.reason = "running", None
+        self.last_eval = {}
+        self._event("detector_start", pid=child.pid, attempt=self.starts, restarts=self.restarts,
+                    memory_gate=memory_gate)
+        self._out(f"Dedektör başlatıldı (PID {child.pid}, deneme {self.starts}).")
+
+    def _check_health(self, now: float) -> None:
+        uptime = now - self.child.started_mono
+        if uptime >= self.cfg.stable_sec and not self._stable_marked:
+            self._stable_marked = True
+            if self.policy.consecutive or self.policy.trips:
+                self._event("stable", uptime_sec=round(uptime))
+            self.policy.mark_stable()
+        self.health.poll(now, time.time())
+        ev = self.health.evaluate(now, time.time())
+        prev = self.last_eval.get("state")
+        self.last_eval = ev
+        if ev["state"] == CRITICAL and prev != CRITICAL:
+            self._critical(",".join(ev["critical"])[:200])
+        elif ev["state"] != prev and prev is not None:
+            self._event("health", state=ev["state"], reasons=(ev["critical"] + ev["degraded"])[:10])
+        if ev["action"]:
+            self._event("hang_detected", reason=ev["action"])
+            self._out(f"KRİTİK: dedektör yanıt vermiyor ({ev['action']}); kontrollü yeniden başlatılıyor.")
+            self._requested = f"hang:{ev['action']}"
+            self.state, self.reason = "restarting", self._requested
+            self._write_status()                          # kapanış beklemesi boyunca durum görünür kalsın
+            code = self._stop_child(reason=self._requested)
+            self._on_exit(code)
+
+    def _stop_child(self, reason: str) -> int | None:
+        """Kontrollü kapanış (Ctrl+C yolu ile aynı) -> süre dolarsa job/süreç grubu sonlandırılır."""
+        try:
+            self.paths["det_stop"].write_text(json.dumps({"reason": reason.split(":")[0],
+                                                          "at": runstate._iso(time.time())}), encoding="utf-8")
+        except OSError:
+            pass
+        code = self.child.wait(self.cfg.graceful_timeout_sec)
+        if code is None:
+            self._forced = True
+            self._event("forced_stop", after_sec=self.cfg.graceful_timeout_sec)
+            self._out(f"UYARI: dedektör {self.cfg.graceful_timeout_sec:.0f} sn içinde kapanmadı; süreç ağacı "
+                      f"sonlandırıldı (outbox'a yazılmış olaylar korunur).")
+            self.child.terminate_tree()
+            code = self.child.poll()
+        return code
+
+    def _on_exit(self, code) -> None:
+        now = time.monotonic()
+        child = self.child
+        uptime = round(now - child.started_mono, 1)
+        leftovers = child.terminate_tree(wait=10.0)     # yetim kalan kamera süreçleri (ör. ana süreç öldürüldü)
+        child.close()
+        if self._requested:
+            kind, reason = "hang", self._requested
+        else:
+            kind, reason = runstate.classify_exit(code)
+        self.last_exit = {"code": code, "class": kind, "reason": reason, "at": runstate._iso(time.time()),
+                          "uptime_sec": uptime, "forced": self._forced, "leftover_processes": leftovers}
+        self._event("detector_exit", **self.last_exit)
+        self._out(f"Dedektör kapandı: kod {code}, sınıf {kind} ({reason}), çalışma süresi {uptime} sn"
+                  + (f", {leftovers} artık süreç sonlandırıldı" if leftovers else "") + ".")
+        self.child, self.health = None, None
+        if kind == "ok":
+            self.state, self.reason = "completed", reason
+            self._event("completed")
+            return
+        d = self.policy.on_failure(now, kind, uptime, reason)
+        if d.action == "fatal":
+            self._fatal(d.reason)
+        elif d.action == "open":
+            self.state, self.reason, self.next_start = "circuit_open", d.reason, now + d.delay
+            self._critical(f"circuit_open:{d.reason}")
+            self._event("circuit_open", cooldown_sec=d.delay, **self.policy.snapshot())
+            self._out(f"KRİTİK: kısa sürede çok fazla çökme; yeniden başlatma {d.delay:.0f} sn askıya alındı "
+                      f"(devre kesici, açılma {self.policy.trips}/{self.cfg.breaker_max_trips}).")
+        else:
+            self.state, self.reason, self.next_start = "backoff", d.reason, now + d.delay
+            self._event("restart_scheduled", delay_sec=d.delay, **self.policy.snapshot())
+            self._out(f"Dedektör {d.delay:.1f} sn sonra yeniden başlatılacak.")
+
+    def _shutdown(self) -> None:
+        self.state = "stopping"
+        self._event("stop_requested")
+        self._write_status()
+        if self.child is not None:
+            self._requested = "user_stop"
+            code = self._stop_child(reason="user_stop")
+            leftovers = self.child.terminate_tree()
+            self.child.close()
+            self.last_exit = {"code": code, "class": "stopped", "reason": "user_stop",
+                              "at": runstate._iso(time.time()),
+                              "uptime_sec": round(time.monotonic() - self.child.started_mono, 1),
+                              "forced": self._forced, "leftover_processes": leftovers}
+            self._event("detector_exit", **self.last_exit)
+            self.child, self.health = None, None
+        self.state, self.reason = "stopped", "user_stop"
+        _unlink(self.paths["stop"])
+        self._event("supervisor_stop")
+        self._out("Supervisor durduruldu (kullanıcı isteği).")
+
+    def _fatal(self, reason: str) -> None:
+        self.state, self.reason = "fatal", reason
+        self._critical(f"fatal:{reason}")
+        self._event("fatal", reason=reason)
+        self._last_reminder = time.monotonic()
+        self._out(f"KRİTİK: dedektör otomatik olarak yeniden başlatılmayacak ({reason}). Operatör müdahalesi gerekli.")
+
+    def _critical(self, reason: str) -> None:
+        self.last_critical = {"at": runstate._iso(time.time()), "reason": reason}
+
+    # ------------------------------------------------ gözlemlenebilirlik
+    def _event(self, event: str, **detail) -> None:
+        rec = {"at": runstate._iso(time.time()), "event": event, **detail}
+        self.history.append(rec)
+        try:
+            with open(self.paths["events"], "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    def _resources(self) -> dict:
+        now = time.monotonic()
+        if now - self._res_at >= max(10.0, self.cfg.status_every_sec):
+            self._res_at = now
+            members = self.child.members() if self.child is not None else []
+            rss = procutil.rss_bytes(members) if members else None
+            own = procutil.self_rss_bytes()
+            avail = self.mem_probe()
+            self._res = {"supervisor_rss_mb": round(own / MiB, 1) if own is not None else None,
+                         "detector_tree_rss_mb": round(rss / MiB, 1) if rss is not None else None,
+                         "detector_processes": len(members) if self.child is not None else 0,
+                         "available_mb": round(avail / MiB) if avail is not None else None}
+        return self._res
+
+    def status(self) -> dict:
+        now = time.monotonic()
+        ch = self.child
+        ev = self.last_eval or {}
+        det_state = "running" if ch is not None else ("stopped" if self.state in ("stopped", "stopping")
+                                                      else "not_running")
+        app = ev.get("state") if ch is not None else (CRITICAL if self.state in ("fatal", "circuit_open",
+                                                                                  "waiting_memory") else
+                                                      INFO if self.state in ("stopped", "completed") else DEGRADED)
+        return {
+            "schema": 1, "updated_at": runstate._iso(time.time()),
+            "supervisor": {"pid": os.getpid(), "state": self.state, "reason": self.reason,
+                           "started_at": self.started_at,
+                           "next_start_in_sec": round(max(0.0, self.next_start - now), 1)
+                           if ch is None and self.state in ("backoff", "circuit_open", "waiting_memory") else None,
+                           "policy": self.policy.snapshot(), "restart_on_hang": self.cfg.restart_on_hang},
+            "detector": {"state": det_state, "pid": ch.pid if ch else None,
+                         "started_at": runstate._iso(ch.started_wall) if ch else None,
+                         "uptime_sec": round(now - ch.started_mono, 1) if ch else None,
+                         "starts": self.starts, "restarts": self.restarts, "last_restart_at": self.last_restart_at,
+                         "last_exit": self.last_exit},
+            "application": {"state": app, "critical": ev.get("critical", []), "degraded": ev.get("degraded", []),
+                            "main_loop": ev.get("main_loop")},
+            "cameras": ev.get("cameras", {}),
+            "resources": self._resources(),
+            "last_critical": self.last_critical,
+            "history": list(self.history),
+        }
+
+    def _write_status(self) -> None:
+        try:
+            runstate.write_json_atomic(self.paths["status"], self.status())
+        except Exception:                                # noqa: BLE001 — durum yazımı gözetimi durdurmasın
+            pass
+
+    def _install_signals(self) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            return
+        handler = lambda *_: self._stop.set()           # noqa: E731
+        for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+            if hasattr(signal, name):
+                try:
+                    signal.signal(getattr(signal, name), handler)
+                except (OSError, ValueError):
+                    pass
+
+
+# ---------------------------------------------------------------- yardımcılar
+def _unlink(p: Path) -> None:
+    try:
+        p.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+
+
+def _rotate(path: Path, max_bytes: int, keep: int) -> None:
+    """Yalnız supervisor'ın kendi log dosyaları (detector.log, supervisor.events.jsonl). Başka dosya silinmez."""
+    try:
+        if not path.exists() or path.stat().st_size < max_bytes:
+            return
+        for i in range(keep - 1, 0, -1):
+            src = Path(f"{path}.{i}")
+            if src.exists():
+                os.replace(src, Path(f"{path}.{i + 1}"))
+        os.replace(path, Path(f"{path}.1"))
+    except OSError:
+        pass
+
+
+def _fmt_status(s: dict, alive: bool) -> str:
+    sup, det, app = s["supervisor"], s["detector"], s["application"]
+    lines = [f"Supervisor : {sup['state']}" + (f" ({sup['reason']})" if sup.get("reason") else "")
+             + ("" if alive else "  [ÇALIŞMIYOR — bu dosya son bilinen durumdur]") + f"  güncelleme {s['updated_at']}",
+             f"Dedektör   : {det['state']}  PID {det['pid']}  çalışma {det['uptime_sec']} sn  yeniden başlatma "
+             f"{det['restarts']}  son {det['last_restart_at']}"]
+    if det.get("last_exit"):
+        e = det["last_exit"]
+        lines.append(f"Son kapanış: kod {e['code']} sınıf {e['class']} ({e['reason']}) {e['at']}"
+                     + (" [zorla]" if e.get("forced") else ""))
+    ml = app.get("main_loop") or {}
+    lines.append(f"Uygulama   : {app['state']}  ana döngü {ml.get('state')} (son kalp atışı "
+                 f"{ml.get('last_heartbeat_at')})")
+    for r in app.get("critical", []):
+        lines.append(f"  KRİTİK  {r}")
+    for r in app.get("degraded", []):
+        lines.append(f"  uyarı   {r}")
+    for cid, c in (s.get("cameras") or {}).items():
+        d = c.get("delivery") or {}
+        lines.append(f"  [{cid}] {c['state']} ({c['severity']}) son kare {c.get('last_frame_age_sec')} sn önce, "
+                     f"yeniden bağlanma {c.get('reconnects')}, teslim {d.get('state')} bekleyen {d.get('pending')}"
+                     + (f" bayraklar {','.join(c['flags'])}" if c.get("flags") else ""))
+    if s.get("last_critical"):
+        lines.append(f"Son kritik : {s['last_critical']['reason']} @ {s['last_critical']['at']}")
+    r = s.get("resources") or {}
+    lines.append(f"Kaynak     : supervisor {r.get('supervisor_rss_mb')} MB, dedektör ağacı "
+                 f"{r.get('detector_tree_rss_mb')} MB / {r.get('detector_processes')} süreç, kullanılabilir RAM "
+                 f"{r.get('available_mb')} MB")
+    return "\n".join(lines)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="python supervisor.py", description="PPE dedektör süreç gözetimi (FAZ 05)")
+    ap.add_argument("--run-dir", default=os.getenv("SUPERVISOR_RUN_DIR"),
+                    help="durum/log klasörü (varsayılan detector/run)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run", help="dedektörü gözetim altında çalıştır (ön planda)")
+    r.add_argument("--python", default=os.getenv("SUPERVISOR_PYTHON"), help="dedektör venv yorumlayıcısı")
+    r.add_argument("--entry", default=None, help=argparse.SUPPRESS)              # yalnız testler (sahte dedektör)
+    for f in TUNABLE:
+        opt = "--" + f.name.replace("_", "-")
+        if f.type in (bool, "bool"):
+            r.add_argument(opt, type=_parse_bool, default=None, metavar="0|1")
+        else:
+            r.add_argument(opt, type=type(f.default), default=None)
+    r.add_argument("detector_args", nargs=argparse.REMAINDER, help="-- sonrası dedektöre aynen geçer (loglanmaz)")
+    s = sub.add_parser("status", help="son durumu göster")
+    s.add_argument("--json", action="store_true")
+    t = sub.add_parser("stop", help="çalışan supervisor'ı ve dedektörü kontrollü durdur")
+    t.add_argument("--timeout", type=float, default=120.0)
+    a = ap.parse_args(argv)
+
+    base = Config(run_dir=a.run_dir).resolve()
+    lock = runstate.InstanceLock(base.run_dir / "supervisor.lock")
+    status_path = base.run_dir / "supervisor.status.json"
+    if a.cmd == "status":
+        s = runstate.read_json(status_path, retries=10)
+        alive = lock.held_by_other()
+        if s is None:
+            print("Durum dosyası yok: supervisor bu klasörde hiç çalışmamış." if not alive else
+                  "Supervisor çalışıyor ama henüz durum yazmadı.")
+            return 0 if alive else 1
+        print(json.dumps({**s, "supervisor_alive": alive}, ensure_ascii=False, indent=1) if a.json
+              else _fmt_status(s, alive))
+        return 0
+    if a.cmd == "stop":
+        if not lock.held_by_other():
+            print("Supervisor çalışmıyor; durdurulacak bir şey yok.")
+            return 0
+        (base.run_dir / "supervisor.stop").write_text(runstate._iso(time.time()), encoding="utf-8")
+        print("Durdurma isteği gönderildi; dedektör kontrollü kapanıyor…", flush=True)
+        end = time.monotonic() + a.timeout
+        while time.monotonic() < end:
+            if not lock.held_by_other():
+                s = runstate.read_json(status_path, retries=10) or {}
+                print("Durduruldu.", (s.get("detector") or {}).get("last_exit") or "")
+                return 0
+            time.sleep(0.5)
+        print(f"HATA: supervisor {a.timeout:.0f} sn içinde durmadı.")
+        return 1
+
+    cfg = config_from_env(Config(run_dir=a.run_dir, python=a.python, entry=a.entry))
+    for f in TUNABLE:
+        v = getattr(a, f.name)
+        if v is not None:
+            setattr(cfg, f.name, v)
+    extra = list(a.detector_args or [])
+    if extra and extra[0] == "--":
+        extra = extra[1:]
+    cfg.args = extra
+    return Supervisor(cfg).run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
