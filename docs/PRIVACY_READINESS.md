@@ -17,7 +17,7 @@ otomatik disiplin/yaptırım, performans takibi, ses kaydı, işyeri dışı izl
 | Veri | Kişisel veri mi | Nerede | Saklama (bugün) | Erişim |
 |---|---|---|---|---|
 | Canlı video kareleri | Evet (görüntü) | RAM, ağ (WS/MJPEG) | yalnız son kare, kalıcı değil | supervisor+, kapsamlı |
-| İhlal snapshot'ları | Evet (görüntü) | `data/snapshots`, yedekler | **süresiz** (silme yok) | supervisor+, kapsamlı |
+| İhlal snapshot'ları | Evet (görüntü) | `data/snapshots`, yedekler | **süresiz** — imha aracı hazır (FAZ 03), süre tanımlanınca N gün; yedekler ayrı | supervisor+, kapsamlı |
 | İz ID (ByteTrack) | Dolaylı (run içinde takma ad) | DB | süresiz | viewer+ |
 | Eksik ekipman, zaman, kamera | Dolaylı (görüntüyle birleşince) | DB | süresiz | viewer+ |
 | Kişi (iz) raporu | Dolaylı | DB | süresiz | viewer+ |
@@ -33,10 +33,15 @@ Biyometrik işleme yapılmaz (yüz şablonu çıkarılmaz). Görüntüler yine d
 1. **Hukuki dayanak** (KVKK md. 5): olası dayanaklar (ör. 6331 sayılı İSG Kanunu kapsamındaki yükümlülükler, meşru
    menfaat) hukuk birimince belirlenmeli; açık rıza işveren-çalışan ilişkisinde tek dayanak olarak uygun olmayabilir.
 2. **Aydınlatma** (md. 10): kamera konumları, amaç, saklama süresi, erişen roller, haklar ve başvuru kanalı; sahada
-   görünür levha ve yazılı bildirim. Taslak metin hazırlanmadı.
+   görünür levha ve yazılı bildirim. Teknik taslak (FAZ 03): [AYDINLATMA_METNI_TASLAK.md](legal/AYDINLATMA_METNI_TASLAK.md)
+   — hukuk birimi onaylamadan kullanılmaz.
 3. **Ölçülülük**: kamera açıları yalnız çalışma alanı; dinlenme/soyunma/WC alanları kesinlikle kapsam dışı.
-4. **Saklama ve imha**: bugün otomatik silme yok. Önerilen: snapshot'lar N gün (ör. 30), olay kayıtları M ay; imha
-   kaydı tutulmalı (KVKK Kişisel Verilerin Silinmesi Yönetmeliği). Teknik araç FAZ 7+ işidir; uygulanmadı.
+4. **Saklama ve imha**: görüntü imhası için araç hazır (FAZ 03, `maintenance.retention`; [DATABASE.md](DATABASE.md)
+   "Görüntü imhası"): süre `SNAPSHOT_RETENTION_DAYS` ile verilir, elle imha onay adedi ister, otomatik mod ayrıca
+   açılır, her imha `audit_log`'a imha kaydı (`retention_purge`) olarak yazılır. **Süre henüz tanımlanmadı; bugün
+   hiçbir görüntü silinmiyor.** Karar gerekenler: görüntü süresi N gün (ör. 30), olay kayıtları ve inceleme
+   gerekçeleri için M ay, yedek saklama süresi (≤ N), imha kayıtlarının saklama süresi ve periyodik imha sıklığı
+   (KVKK Kişisel Verilerin Silinmesi Yönetmeliği). Olay kaydı ve gerekçe imhası için araç yok.
 5. **VERBİS** kaydı ve kişisel veri işleme envanterine eklenmesi.
 6. **İlgili kişi hakları** (md. 11): başvuru alma, görüntü erişim talebi süreci (başka kişilerin maskelenmesi gerekir —
    araç yok).

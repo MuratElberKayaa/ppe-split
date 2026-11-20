@@ -78,9 +78,41 @@ RTX 3050 dizüstü, Docker Desktop). En iyi süre / 3 deneme:
 yüzden **yeni indeks/migration eklenmedi**. Süreler olay sayısıyla yaklaşık doğrusal büyür. ~1–3 milyon olayın
 üzerinde (özet > ~2–5 sn) önerilen adım: ingest sırasında güncellenen `incident_summary` tablosu (yeni migration).
 
-## Saklama (retention) — öneri, uygulanmadı
+## Görüntü imhası (FAZ 03) — araç hazır, süre tanımlanmadı
 
-Bu sürümde **otomatik silme yoktur** ve `ppe_app` rolünün DELETE yetkisi de yoktur.
+İhlal görüntüleri (snapshot) en hassas kişisel veridir. `maintenance.retention` saklama süresi dolan görüntü
+**dosyalarını** siler; DB satırları değişmez (sayımlar, durumlar, olay geçmişi, insan inceleme kararları korunur;
+`ppe_app` rolüne DELETE gerekmez). API bu görüntüleri `snapshot_expired: true` olarak bildirir, arayüz "süresi doldu,
+imha edildi" yazar. Her uygulama `audit_log`'a `retention_purge` imha kaydı yazar (süre, kesim, adet, bayt, en
+eski/en yeni görüntü zamanı; dosya adı yazılmaz).
+
+Saklama süresi (`SNAPSHOT_RETENTION_DAYS`, gün) **veri sorumlusunun / hukuk biriminin kararıdır**; tanımlı değilse
+araç yalnız "KAPALI" der ve hiçbir şey silmez.
+
+```powershell
+# 1) DRY RUN: ne imha edilirdi (hiçbir şey silinmez)
+docker compose exec -T dashboard python -m maintenance.retention --days 30
+# 2) elle imha: --confirm, DRY RUN'daki adetle aynı olmalı (değilse hiçbir şey silinmez)
+docker compose exec -T dashboard python -m maintenance.retention --days 30 --apply --confirm <adet>
+```
+
+**Otomatik imha (isteğe bağlı):** `.env`'de `SNAPSHOT_RETENTION_DAYS=<gün>` ve `RETENTION_AUTO=1`, ardından
+zamanlayıcıdan günde bir `docker compose exec -T dashboard python -m maintenance.retention --auto`. Aday sayısı
+`RETENTION_AUTO_MAX`'ı (5000) aşarsa hiçbir şey silinmez ve çıkış kodu 2 olur; ilk büyük imha elle (adım 2) yapılır.
+Windows Görev Zamanlayıcı örneği (yönetici, proje klasöründe; kurulumu onaydan sonra):
+
+```powershell
+$a = New-ScheduledTaskAction -Execute "docker" -Argument "compose exec -T dashboard python -m maintenance.retention --auto" -WorkingDirectory "C:\ppe-split"
+Register-ScheduledTask -TaskName "PPE goruntu imhasi" -Action $a -Trigger (New-ScheduledTaskTrigger -Daily -At 03:30)
+```
+
+Sınırlar: yedek klasörlerindeki görüntüler bu araçla silinmez. Yedek saklama süresi görüntü saklama süresinden uzun
+olmamalıdır. Eski bir yedekten geri dönüş, imha edilmiş görüntüleri geri getirir; geri dönüşten sonra araç yeniden
+çalıştırılmalıdır ([BACKUP_RESTORE.md](BACKUP_RESTORE.md)). Olay kayıtlarının silinmesi bu araçta yoktur (aşağıda).
+
+## Olay kaydı saklama (retention) — öneri, uygulanmadı
+
+Bu sürümde olay kayıtları için **otomatik silme yoktur** ve `ppe_app` rolünün DELETE yetkisi de yoktur.
 Analiz: `docker compose exec dashboard python -m maintenance.storage retention`.
 
 Ongoing olayı, süren ihlal başına ~3 sn'de bir (`REALERT_SEC`) yazılır; uzun ihlallerde hacmin çoğunu oluşturur.

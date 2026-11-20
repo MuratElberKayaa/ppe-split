@@ -93,6 +93,11 @@ services:
       SESSION_IDLE_MINUTES: ${SESSION_IDLE_MINUTES:-30}
       SESSION_MAX_HOURS: ${SESSION_MAX_HOURS:-12}
       OPS_METRICS: ${OPS_METRICS:-1}            # FAZ 9: /api/ops/metrics (yalnız admin); 0 = kapalı
+      # FAZ 03 görüntü saklama/imha (maintenance.retention). Boş = KAPALI (hiçbir görüntü silinmez). Süre veri
+      # sorumlusunun kararıdır; otomatik imha ayrıca RETENTION_AUTO=1 ister (docs/DATABASE.md "Görüntü imhası").
+      SNAPSHOT_RETENTION_DAYS: ${SNAPSHOT_RETENTION_DAYS:-}
+      RETENTION_AUTO: ${RETENTION_AUTO:-0}
+      RETENTION_AUTO_MAX: ${RETENTION_AUTO_MAX:-5000}
     depends_on:
       db:
         condition: service_healthy

@@ -853,6 +853,7 @@ function incidentRow(i) {
     el("td", { text: i.status === "active" ? "sürüyor" : fmtDur(i.duration_sec) }), reviewCell(i.review),
     TECH ? el("td", { class: "num", text: fmtN(i.event_count) }) : null,
     el("td", null, i.snapshot_restricted ? el("span", { class: "why", text: "yetki gerekli" })
+      : i.snapshot_expired ? el("span", { class: "why", text: "süresi doldu, imha edildi" })      // FAZ 03
       : thumbOf(i.snapshot, `${i.camera_id}${TECH ? ` iz ${i.track_id}` : ""} ihlal anı`)), el("td", null, btn));
 }
 async function loadHistory(append) {
@@ -889,6 +890,7 @@ async function showIncident(id) {
     const pic = SNAP_RE.test(d.snapshot || "")
       ? Object.assign(el("img", { alt: "İhlal başlangıç anı" }), { src: d.snapshot, onclick: () => zoom(d.snapshot) })
       : el("div", { class: "empty", text: d.snapshot_restricted ? "Görüntüyü yalnız kullanıcı ve yönetici rolleri görebilir."
+        : d.snapshot_expired ? "Görüntünün saklama süresi doldu; görüntü imha edildi. Olay kaydı korunuyor."
         : d.snapshot_missing ? "Görüntü dosyası bulunamadı." : "Görüntü kaydı yok." });
     const video = d.video_first_sec == null ? "–" : `${d.video_first_sec} – ${d.video_last_sec} sn`;
     const info = kv([
@@ -1006,7 +1008,7 @@ function reviewPanel(id, review, alive) {
     el("label", { class: "field" }, noteLbl, note),
     count,
     el("p", { class: "pii", id: "rvPii", text: "Gerekçeye kişi adı, T.C. kimlik no, telefon veya sağlık bilgisi gibi kişisel veri " +
-      "yazmayın. Gerekçe inceleme geçmişinde ve denetim kaydında saklanır, düzeltilemez." }),
+      "yazmayın. Gerekçe inceleme geçmişinde kalıcı olarak saklanır ve düzeltilemez." }),
     el("label", { class: "cand" }, cand, el("span", { text: "Etiketleme adayı olarak işaretle" }),
       el("small", { text: "Yalnızca bir işarettir; görüntü bu işaretle eğitim verisi olmaz. Aktarım ayrı onay gerektirir." })),
     conflict, submit, msg);

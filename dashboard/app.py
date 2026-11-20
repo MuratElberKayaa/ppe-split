@@ -33,6 +33,7 @@ from db.health import check_ready
 from db.session import get_engine, get_session
 from ingest import schemas, snapshots
 from ingest.redact import redact_source, redact_text
+from maintenance.retention import configured_days as _retention_days
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
 INGEST_TOKEN = os.getenv("INGEST_TOKEN", "")
@@ -77,6 +78,9 @@ if not BUILD_INFO["verified"]:
 
 SNAP_DIR = DATA_DIR / "snapshots"
 SNAP_DIR.mkdir(parents=True, exist_ok=True)
+# FAZ 03: görüntü saklama süresi (gün; maintenance.retention ile aynı ayar). Tanımlıysa süresi dolup imha edilmiş
+# görüntü "dosya bulunamadı" hatasından ayrı bildirilir. Geçersiz değer açılışı durdurur (sessizce yok sayılmaz).
+SNAPSHOT_RETENTION_DAYS = _retention_days()
 
 EMPTY_SUMMARY = {"t": 0, "people": 0, "ok": 0, "viol": 0, "analyzing": 0,
                  "raw_helmets": 0, "raw_vests": 0}
@@ -783,16 +787,21 @@ def _missing_text(helmet: bool, vest: bool) -> str:
     return " + ".join(x for x, f in ((schemas.HELMET_TEXT, helmet), (schemas.VEST_TEXT, vest)) if f)
 
 
-def _snapshot(path: Optional[str], images: bool = True) -> dict:
+def _snapshot(path: Optional[str], images: bool = True, at: Optional[datetime] = None) -> dict:
     """Yalnızca DB'deki doğrulanmış biçimdeki ve diskte gerçekten bulunan dosya için URL verir. images=False
-    (viewer rolü): görüntü bağlantısı verilmez, yalnız var olduğu belirtilir (kişisel veri en aza indirme)."""
+    (viewer rolü): görüntü bağlantısı verilmez, yalnız var olduğu belirtilir (kişisel veri en aza indirme).
+    FAZ 03: dosya yoksa ve olay zamanı (at) saklama süresinden eskiyse snapshot_expired (imha edildi), değilse
+    snapshot_missing (beklenmeyen eksik dosya)."""
+    out = {"snapshot": None, "snapshot_missing": False, "snapshot_restricted": False, "snapshot_expired": False}
     if not path:
-        return {"snapshot": None, "snapshot_missing": False, "snapshot_restricted": False}
+        return out
     if not images:
-        return {"snapshot": None, "snapshot_missing": False, "snapshot_restricted": True}
+        return {**out, "snapshot_restricted": True}
     if not _SNAP_URL.match(path) or not (SNAP_DIR / path.split("/", 1)[1]).is_file():
-        return {"snapshot": None, "snapshot_missing": True, "snapshot_restricted": False}
-    return {"snapshot": "/" + path, "snapshot_missing": False, "snapshot_restricted": False}
+        expired = (SNAPSHOT_RETENTION_DAYS is not None and at is not None
+                   and (datetime.now(timezone.utc) - at).total_seconds() > SNAPSHOT_RETENTION_DAYS * 86400)
+        return {**out, "snapshot_expired": True} if expired else {**out, "snapshot_missing": True}
+    return {**out, "snapshot": "/" + path}
 
 
 def _report_summary(md: Optional[dict]) -> Optional[dict]:
@@ -857,7 +866,7 @@ def _incident_full(r: dict, images: bool = True) -> dict:
             "missing": _missing_text(r["missing_helmet"], r["missing_vest"]),
             "missing_at_start": _missing_text(r["start_missing_helmet"], r["start_missing_vest"]),
             "event_count": r["event_count"], "ongoing_count": r["ongoing_count"],
-            **_snapshot(r["snapshot_path"], images), "review": _review_out(r, images)}
+            **_snapshot(r["snapshot_path"], images, r["started_at"]), "review": _review_out(r, images)}
 
 
 def _run_out(r: dict) -> dict:
@@ -923,7 +932,7 @@ def history_incident(incident_id: uuid.UUID, ctx: AuthCtx = Depends(require("vie
                  "video_time_sec": _num(e["video_time_sec"]),
                  "missing": _missing_text(e["missing_helmet"], e["missing_vest"]),
                  **({"helmet_rate": e["helmet_rate"], "vest_rate": e["vest_rate"]} if ctx.model_scores else {}),
-                 "box": e["box"], **_snapshot(e["snapshot_path"], images)} for e in r["timeline"]]
+                 "box": e["box"], **_snapshot(e["snapshot_path"], images, e["occurred_at"])} for e in r["timeline"]]
     camera = {"id": r["camera_id"], "name": r["source_label"], "current_name": r["camera_current_name"]}
     if not ctx.technical:                       # user/viewer: run, kapanış nedeni ve olay teknik alanları yok
         return {**_incident_out(r, images, False), "camera": camera,

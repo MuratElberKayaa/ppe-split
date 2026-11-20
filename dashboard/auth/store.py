@@ -184,7 +184,9 @@ def revoke_user_sessions(s: Session, user_id: int, reason: str) -> int:
 AUDIT_DETAIL_KEYS = {"reason", "path", "method", "role", "target_user_id", "changes", "camera_id", "snapshot",
                      "required_role", "profile", "count", "run_id", "threshold_minutes",
                      # 0007 insan incelemesi: karar notu (serbest metin) denetim kaydına YAZILMAZ
-                     "incident_id", "review_status", "previous_status", "version"}
+                     "incident_id", "review_status", "previous_status", "version",
+                     # FAZ 03 imha kaydı (retention_purge): dosya adı/görüntü YAZILMAZ, yalnız sayı ve zaman aralığı
+                     "threshold_days", "cutoff", "failed", "bytes", "first_at", "last_at"}
 
 
 def audit(s: Session, event: str, outcome: str, *, user_id=None, ip=None, detail=None) -> None:

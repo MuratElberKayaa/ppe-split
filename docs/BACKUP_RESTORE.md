@@ -114,7 +114,12 @@ docker compose up -d
 # 5. Snapshot'lar: yedekteki dosyaları data\snapshots'a kopyalayın (var olanların üzerine YAZMAYIN)
 robocopy backups\ppe-<UTC>\snapshots data\snapshots /XC /XN /XO
 # 6. Kontrol: http://127.0.0.1:8000/health/ready ve geçmiş ekranı
+# 7. FAZ 03: görüntü saklama süresi tanımlıysa, yedekle geri gelen süresi dolmuş görüntüleri yeniden imha edin
+docker compose exec -T dashboard python -m maintenance.retention          # DRY RUN, sonra --apply --confirm <adet>
 ```
+
+Görüntü saklama süresi tanımlandığında yedek saklama süresi ondan uzun olmamalıdır; aksi hâlde imha edilen görüntüler
+yedeklerde yaşamaya devam eder (`docs/DATABASE.md` "Görüntü imhası").
 
 Farklı bir PostgreSQL kümesine taşırken roller yoktur: `.env`'deki parolalarla `docker compose up -d`, `db-roles`
 servisini çalıştırarak rolleri ve sahiplikleri yeniden kurar.
