@@ -194,6 +194,37 @@
   .detail-top { display: grid; grid-template-columns: 220px 1fr; gap: 16px; }
   .detail-top img { width: 100%; max-height: 300px; object-fit: contain; background: #0c0f12; cursor: zoom-in; }
   @media (max-width: 640px) { .detail-top { grid-template-columns: 1fr; } .page, main { padding: 12px 16px; } .filters select, .filters input { min-width: 0; width: 100%; } .filters label { flex: 1 1 140px; } }
+
+  /* ---------- insan incelemesi (FAZ 02-C): otomatik kayıt durumundan (.pill) ayrı görünüm ---------- */
+  .rv { display: inline-block; padding: 1px 8px; font-size: 12px; font-weight: 700; border: 1px solid currentColor; white-space: nowrap; }
+  .rv.UNREVIEWED { color: var(--ink-soft); border-style: dashed; font-weight: 500; }
+  .rv.CONFIRMED_VIOLATION { color: var(--bad); }
+  .rv.FALSE_ALARM { color: var(--ok); }
+  .rv.INCONCLUSIVE { color: var(--warn); }
+  .review { border-top: 1px solid var(--line); margin-top: 14px; }
+  .review h2 { padding-left: 0; border: 0; }
+  .review .rv-now { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 13.5px; margin: 0 0 6px; }
+  .review .rv-now .meta { color: var(--ink-soft); overflow-wrap: anywhere; min-width: 0; }
+  .review .rv-reason { font-size: 13.5px; margin: 0 0 8px; overflow-wrap: anywhere; white-space: pre-wrap; }
+  .review form { margin: 10px 0 0; }
+  .review fieldset { border: 0; padding: 0; margin: 0 0 10px; display: grid; gap: 6px; min-width: 0; }
+  .review legend { font-size: 13px; color: var(--ink-soft); padding: 0; margin-bottom: 6px; }
+  .review label.opt { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 8px; align-items: start; padding: 7px 10px; border: 1px solid var(--line); cursor: pointer; font-size: 14px; }
+  .review label.opt:has(input:checked) { border-color: var(--ink); background: var(--muted-bg); }
+  .review label.opt small { grid-column: 2; color: var(--ink-soft); font-size: 12.5px; }
+  .review .field { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--ink-soft); }
+  .review textarea { font: inherit; font-size: 14px; width: 100%; min-height: 76px; padding: 6px 8px; background: var(--concrete); color: var(--ink); border: 1px solid var(--line); resize: vertical; }
+  .review .count { font-size: 12px; color: var(--ink-soft); text-align: right; font-variant-numeric: tabular-nums; }
+  .review .pii { font-size: 12.5px; color: var(--warn); margin: 2px 0 8px; }
+  .review .cand { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 8px; align-items: start; font-size: 13.5px; margin: 0 0 10px; cursor: pointer; }
+  .review .cand small { grid-column: 2; color: var(--ink-soft); font-size: 12.5px; }
+  .review .msg { font-size: 13.5px; margin: 8px 0 0; min-height: 1em; }
+  .review .msg.err { color: var(--bad); } .review .msg.ok { color: var(--ok); }
+  .review .conflict { border-left: 4px solid var(--warn); padding: 8px 12px; margin: 8px 0; font-size: 13.5px;
+                      background: color-mix(in srgb, var(--warn) 12%, transparent); overflow-wrap: anywhere; }
+  .review ol.rv-hist { margin: 4px 0 0; padding-left: 22px; font-size: 13.5px; }
+  .review ol.rv-hist li { margin-bottom: 6px; overflow-wrap: anywhere; }
+  .review ol.rv-hist .why { white-space: pre-wrap; }
 </style>
 </head>
 <body>
@@ -285,10 +316,15 @@
         <option value="stale">Kadrajdan çıktı</option><option value="run_end">Run bitiminde açıktı</option>
         <option value="unknown">Belirsiz</option><option value="orphan">Başlangıçsız</option>
       </select></label>
-      <div class="actions"><button type="submit" class="primary">Uygula</button><button type="button" id="hReset">Sıfırla</button></div>
+      <label>İnsan incelemesi<select name="review_status">
+        <option value="">Tümü</option><option value="UNREVIEWED">İncelenmedi</option>
+        <option value="CONFIRMED_VIOLATION">İhlal doğrulandı</option><option value="FALSE_ALARM">Yanlış alarm</option>
+        <option value="INCONCLUSIVE">Karar verilemedi</option>
+      </select></label>
+      <div class="actions"><button type="submit" class="primary">Uygula</button><button type="button" id="hReset">Sıfırla</button><button type="button" id="hQueue" hidden>İnceleme bekleyenler</button></div>
       <span class="chip" id="hRunChip" hidden><span></span><button type="button" aria-label="Run filtresini kaldır">×</button></span>
     </form>
-    <p class="note">Her satır bir ihlaldir (başlangıç → sürüyor → bitiş olayları tek satırda).<span id="hNoteTrack"> İz ID, o run içindeki takip numarasıdır; gerçek kişi kimliği değildir.</span> Tarihler bu bilgisayarın saat dilimine göredir.</p>
+    <p class="note">Her satır bir ihlaldir (başlangıç → sürüyor → bitiş olayları tek satırda).<span id="hNoteTrack"> İz ID, o run içindeki takip numarasıdır; gerçek kişi kimliği değildir.</span> "Durum" sistemin otomatik kaydıdır; "İnceleme" bir kişinin görüntüye bakarak verdiği karardır ve otomatik kaydı değiştirmez. Tarihler bu bilgisayarın saat dilimine göredir.</p>
     <div class="tscroll" id="hTable"></div>
     <div class="more" id="hMore" hidden><button type="button">Daha fazla yükle</button></div>
     <div class="status-line" id="hStatus" aria-live="polite"></div>
@@ -307,7 +343,12 @@
     <div class="status-line" id="sStatus" aria-live="polite"></div>
   </div>
   <div class="tally wrap" id="sTiles"></div>
-  <p class="note" style="padding:6px 0 0">İhlal sayıları tekil ihlallerdir (başlangıç olayı olanlar); "sürüyor" tekrarları sayıyı artırmaz.<span id="sNoteRaw"> Ham olay sayısı ayrıca gösterilir.</span></p>
+  <p class="note" style="padding:6px 0 0">Yukarıdaki sayılar sistemin otomatik kaydıdır: "Kayıtlı ihlal", başlangıç olayı kaydedilmiş tekil ihlaldir; "sürüyor" tekrarları sayıyı artırmaz ve bir kişinin onayı anlamına gelmez.<span id="sNoteRaw"> Ham olay sayısı ayrıca gösterilir.</span></p>
+  <div class="box">
+    <h2>İnsan incelemesi (aynı filtreler)</h2>
+    <div class="tally wrap" id="sReview" style="margin-top:0;border:0"></div>
+    <p class="note">Bir kişinin görüntüye bakarak verdiği kararlardır. Otomatik sayımları değiştirmez; "Yanlış alarm" olarak işaretlenen ihlal yukarıdaki sayılarda kalmaya devam eder.</p>
+  </div>
   <div class="split">
     <div class="box">
       <h2 id="sChartTitle">Günlük ihlal sayısı</h2>
@@ -806,10 +847,10 @@ const H = { cursor: null, run: null, busy: false };
 function incidentRow(i) {
   const btn = el("button", { type: "button", text: "Detay" });
   btn.onclick = () => showIncident(i.incident_id);
-  return el("tr", null,
+  return el("tr", { "data-incident": i.incident_id },
     el("td", { text: fmtDT(i.started_at) }), camCell(i), TECH ? el("td", { text: `#${i.track_id}` }) : null,
     el("td", { text: i.missing || "–" }), statusCell(i.status, i.status_reason),
-    el("td", { text: i.status === "active" ? "sürüyor" : fmtDur(i.duration_sec) }),
+    el("td", { text: i.status === "active" ? "sürüyor" : fmtDur(i.duration_sec) }), reviewCell(i.review),
     TECH ? el("td", { class: "num", text: fmtN(i.event_count) }) : null,
     el("td", null, i.snapshot_restricted ? el("span", { class: "why", text: "yetki gerekli" })
       : thumbOf(i.snapshot, `${i.camera_id}${TECH ? ` iz ${i.track_id}` : ""} ihlal anı`)), el("td", null, btn));
@@ -821,10 +862,11 @@ async function loadHistory(append) {
   const f = $("hForm").elements;
   try {
     const d = await getJSON("/api/history/incidents", { camera_id: f.camera_id.value, ...rangeParams($("hForm")),
-      equipment: f.equipment.value, status: f.status.value, run_id: H.run, limit: 50, cursor: append ? H.cursor : null });
+      equipment: f.equipment.value, status: f.status.value, review_status: f.review_status.value, run_id: H.run,
+      limit: 50, cursor: append ? H.cursor : null });
     let body = append ? $("hTable").querySelector("tbody") : null;
     if (!body) {
-      const t = table(["Başlangıç", "Kamera", ...(TECH ? ["İz ID"] : []), "Eksik ekipman", "Durum", "Süre",
+      const t = table(["Başlangıç", "Kamera", ...(TECH ? ["İz ID"] : []), "Eksik ekipman", "Durum", "Süre", "İnceleme",
                        ...(TECH ? [{ text: "Olay", class: "num" }] : []), "Görüntü", ""], []);
       $("hTable").replaceChildren(d.total ? t : "");
       body = t.tBodies[0];
@@ -875,8 +917,182 @@ async function showIncident(id) {
       el("h2", { text: "Olay zaman çizelgesi", style: "padding-left:0" }),
       el("div", { class: "tscroll" }, table(["Zaman", "Olay", ...(TECH ? [{ text: "Video sn", class: "num" }] : []), "Eksik",
         ...(SCORES ? [{ text: "Baret (model %)", class: "num" }, { text: "Yelek (model %)", class: "num" }] : [])], rows)),
-      d.timeline_truncated ? el("p", { class: "why", text: "Zaman çizelgesi kısaltıldı (ilk olaylar gösteriliyor)." }) : null);
+      d.timeline_truncated ? el("p", { class: "why", text: "Zaman çizelgesi kısaltıldı (ilk olaylar gösteriliyor)." }) : null,
+      reviewPanel(d.incident_id, d.review, current));
   } catch (e) { if (current()) openDetail("İhlal detayı", el("p", { class: "status-line err", text: e.message })); }
+}
+
+/* ---------- insan incelemesi (FAZ 02-C) ----------
+   Otomatik kayıt (Durum, "kayıtlı ihlal") ile bir kişinin kararı ayrıdır; karar olay kayıtlarını ve sayımları
+   değiştirmez. Karar yalnız permissions.review (supervisor+) oturumunda verilir; viewer yalnız sonucu ve zamanını
+   görür (sunucu inceleyen adını/notu ona göndermez). İyimser kilit: istemci gördüğü version'ı gönderir, başkası araya
+   girdiyse 409 + güncel durum gelir. Tekrar gönderim: her gönderimin request_id'si vardır; AYNI içerik ağ/503
+   hatasından sonra yeniden gönderilirse aynı kimlik kullanılır (sunucu ikinci kez kaydetmez), içerik veya beklenen
+   sürüm değişince yeni kimlik üretilir. Sunucudan gelen her değer textContent ile yazılır. */
+const REVIEW = { UNREVIEWED: "İncelenmedi", CONFIRMED_VIOLATION: "İhlal doğrulandı", FALSE_ALARM: "Yanlış alarm",
+                 INCONCLUSIVE: "Karar verilemedi" };       // otomatik durumdaki "Belirsiz" (unknown) ile karışmasın
+const REVIEW_HELP = {
+  CONFIRMED_VIOLATION: "Görüntüde kişi gerçekten baretsiz veya yeleksiz.",
+  FALSE_ALARM: "Sistem yanılmış: ekipman var ya da algılanan şey kişi değil (makine, gölge, yansıma…).",
+  INCONCLUSIVE: "Görüntüden karar verilemiyor (uzak, bulanık, kısmen görünür)." };
+const REVIEW_ERR = {
+  note_required: "Mevcut bir kararı değiştirirken gerekçe yazmalısınız.",
+  no_change: "Karar zaten bu durumda; değiştirmek için farklı bir seçim yapın.",
+  invalid_status: "Geçersiz karar.",
+  request_id_reused: "Gönderim kimliği çakıştı; lütfen tekrar kaydedin." };
+const NOTE_MAX = 500;
+const NOTE_CTRL = /[\x00-\x08\x0b-\x1f\x7f]/;                 // sunucu da reddeder (app.py _CONTROL)
+let REVIEW_OK = false;
+const rvBadge = st => el("span", { class: `rv ${REVIEW[st] ? st : "UNREVIEWED"}`, text: REVIEW[st] || REVIEW.UNREVIEWED });
+function reviewCell(r) {
+  return el("td", { class: "rv-cell" }, rvBadge(r && r.status),
+    r && r.reviewed_at ? el("span", { class: "why", text: fmtDT(r.reviewed_at) }) : null);
+}
+function updateRowReview(id, r) {                              // açık listedeki satırın rozeti (yeniden yüklemeden)
+  const tr = $("hTable").querySelector(`tr[data-incident="${CSS.escape(String(id))}"]`);
+  const old = tr && tr.querySelector("td.rv-cell");
+  if (old) old.replaceWith(reviewCell(r));
+}
+function uuid4() {          // crypto.randomUUID yalnız güvenli bağlamda (HTTPS/localhost) var; LAN'da düz HTTP olabilir
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+  const h = [...b].map(x => x.toString(16).padStart(2, "0")).join("");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+async function postJSON(path, body) {          // döner: { status, data }; ağ hatası fırlatılır (çağıran yeniden dener)
+  const gen = SESSION;
+  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF || "" },
+                                body: JSON.stringify(body) });
+  if (gen !== SESSION) return { status: 0, data: null };        // bu arada çıkış yapıldı: sonuç yazılmaz
+  if (r.status === 401) { showLogin("Oturum sona erdi; tekrar giriş yapın."); return { status: 401, data: null }; }
+  let data = null;
+  try { data = await r.json(); } catch (e) { /* gövde JSON değil */ }
+  return { status: r.status, data };
+}
+function reviewMeta(r) {
+  return [r.reviewed_at ? fmtDT(r.reviewed_at) : null, r.reviewed_by || null].filter(Boolean).join(" · ");
+}
+function reviewPanel(id, review, alive) {
+  const st = { review: review || { status: "UNREVIEWED", version: 0 }, pending: null, busy: false };
+  const now = el("div", { class: "rv-now" }), reason = el("p", { class: "rv-reason", hidden: true });
+  const box = el("section", { class: "review", "aria-label": "İnsan incelemesi" },
+    el("h2", { text: "İnsan incelemesi" }), now, reason);
+  function showState() {
+    const r = st.review;
+    now.replaceChildren(...[el("span", { text: "Karar:" }), rvBadge(r.status),      // replaceChildren null'ı "null" yazar
+      r.status !== "UNREVIEWED" && reviewMeta(r) ? el("span", { class: "meta", text: reviewMeta(r) }) : null,
+      r.annotation_candidate ? el("span", { class: "meta", text: "· etiketleme adayı" }) : null].filter(Boolean));
+    reason.hidden = !r.note; reason.textContent = r.note ? `Gerekçe: ${r.note}` : "";
+  }
+  showState();
+  if (!REVIEW_OK) {
+    box.append(el("p", { class: "why", text: "Kararı yalnız yetkili kullanıcılar verebilir; inceleyen ve gerekçe bu rolde gösterilmez." }));
+    return box;
+  }
+  const opts = ["CONFIRMED_VIOLATION", "FALSE_ALARM", "INCONCLUSIVE"].map(k => el("label", { class: "opt" },
+    el("input", { type: "radio", name: "decision", value: k }), el("span", { text: REVIEW[k] }),
+    el("small", { text: REVIEW_HELP[k] })));
+  const legend = el("legend");
+  const note = el("textarea", { name: "note", maxlength: NOTE_MAX, rows: 3, "aria-describedby": `rvPii rvCount` });
+  const count = el("div", { class: "count", id: "rvCount", "aria-live": "polite" });
+  const noteLbl = el("span");
+  const cand = el("input", { type: "checkbox", name: "candidate" });
+  const submit = el("button", { type: "submit", class: "primary", text: "Kararı kaydet" });
+  const msg = el("p", { class: "msg", role: "status", "aria-live": "polite" });
+  const conflict = el("div", { class: "conflict", role: "alert", hidden: true });
+  const hist = el("div", null, el("p", { class: "why", text: "Karar geçmişi yükleniyor…" }));
+  const form = el("form", { novalidate: true },
+    el("fieldset", null, legend, opts),
+    el("label", { class: "field" }, noteLbl, note),
+    count,
+    el("p", { class: "pii", id: "rvPii", text: "Gerekçeye kişi adı, T.C. kimlik no, telefon veya sağlık bilgisi gibi kişisel veri " +
+      "yazmayın. Gerekçe inceleme geçmişinde ve denetim kaydında saklanır, düzeltilemez." }),
+    el("label", { class: "cand" }, cand, el("span", { text: "Etiketleme adayı olarak işaretle" }),
+      el("small", { text: "Yalnızca bir işarettir; görüntü bu işaretle eğitim verisi olmaz. Aktarım ayrı onay gerektirir." })),
+    conflict, submit, msg);
+  box.append(form, el("h2", { text: "Karar geçmişi" }), hist);
+  const say = (text, kind) => { msg.textContent = text || ""; msg.className = "msg" + (kind ? " " + kind : ""); };
+  function syncForm() {                              // mevcut karar seçili gelir; değişiklikte gerekçe zorunlu
+    const r = st.review, first = r.status === "UNREVIEWED";
+    legend.textContent = first ? "Karar verin" : "Kararı değiştir";
+    noteLbl.textContent = first ? "Gerekçe (isteğe bağlı)" : "Değişiklik gerekçesi (zorunlu)";
+    form.querySelectorAll("input[name=decision]").forEach(x => { x.checked = x.value === r.status; });
+    cand.checked = !!r.annotation_candidate;
+    note.value = ""; count.textContent = `0 / ${NOTE_MAX}`;
+  }
+  syncForm();
+  note.oninput = () => { count.textContent = `${note.value.length} / ${NOTE_MAX}`; };
+  async function loadHist() {
+    try {
+      const h = await getJSON(`/api/history/incidents/${encodeURIComponent(id)}/reviews`);
+      if (!alive()) return;
+      hist.replaceChildren(h.history.length ? el("ol", { class: "rv-hist" }, h.history.slice().reverse().map(x =>
+        el("li", null, el("span", null, rvBadge(x.status)), " ",
+          `${fmtDT(x.decided_at)} · ${x.reviewed_by}`,
+          x.previous_status ? ` · önceki: ${REVIEW[x.previous_status] || x.previous_status}` : " · ilk karar",
+          x.annotation_candidate ? " · etiketleme adayı" : "",
+          x.note ? el("span", { class: "why", text: `Gerekçe: ${x.note}` }) : null)))
+        : el("p", { class: "why", text: "Henüz karar verilmedi." }));
+    } catch (e) { if (alive()) hist.replaceChildren(el("p", { class: "why", text: e.message || "Karar geçmişi yüklenemedi." })); }
+  }
+  function apply(r) {                                // sunucudaki güncel durum: panel, liste satırı, detay önbelleği
+    st.review = r;
+    DETAIL_CACHE.delete(`/api/history/incidents/${encodeURIComponent(id)}`);
+    updateRowReview(id, r);
+    if (!alive()) return;
+    showState(); syncForm(); loadHist();
+  }
+  form.onsubmit = async e => {
+    e.preventDefault();
+    if (st.busy) return;                             // çift tıklama: ikinci gönderim yok
+    const status = (form.querySelector("input[name=decision]:checked") || {}).value;
+    const text = note.value.trim(), r = st.review;
+    conflict.hidden = true;
+    if (!status) return say("Bir karar seçin.", "err");
+    if (NOTE_CTRL.test(text)) return say("Gerekçe kontrol karakteri içeremez.", "err");
+    if (r.status !== "UNREVIEWED" && status === r.status && cand.checked === !!r.annotation_candidate)
+      return say(REVIEW_ERR.no_change, "err");
+    if (r.status !== "UNREVIEWED" && !text) { say(REVIEW_ERR.note_required, "err"); note.focus(); return; }
+    const body = { status, expected_version: r.version, note: text || null, annotation_candidate: cand.checked };
+    const key = JSON.stringify(body);
+    if (!st.pending || st.pending.key !== key) st.pending = { key, rid: uuid4() };
+    st.busy = true; submit.disabled = true; say("Kaydediliyor…");
+    let res;
+    try { res = await postJSON(`/api/history/incidents/${encodeURIComponent(id)}/review`, { ...body, request_id: st.pending.rid }); }
+    catch (err) {
+      st.busy = false; submit.disabled = false;
+      return say("Sunucuya ulaşılamadı. \"Kararı kaydet\" ile tekrar deneyin; aynı karar iki kez kaydedilmez.", "err");
+    }
+    st.busy = false; submit.disabled = false;
+    const d = res.data && res.data.detail;
+    if (res.status === 0 || res.status === 401) return;
+    if (res.status === 200) {
+      st.pending = null; apply(res.data.review);
+      return say(res.data.replayed ? "Bu karar zaten kaydedilmişti." : "Karar kaydedildi.", "ok");
+    }
+    if (res.status === 409 && d && d.current) {
+      st.pending = null; apply(d.current);
+      const c = d.current;
+      form.querySelectorAll("input[name=decision]").forEach(x => { x.checked = x.value === status; });
+      note.value = text; count.textContent = `${text.length} / ${NOTE_MAX}`;
+      conflict.hidden = false;
+      conflict.textContent = `Bu ihlalin kararı siz kaydetmeden önce ${c.reviewed_by || "başka bir kullanıcı"} tarafından ` +
+        `${c.reviewed_at ? fmtDT(c.reviewed_at) + " tarihinde " : ""}"${REVIEW[c.status] || c.status}" olarak değiştirildi. ` +
+        "Güncel kararı ve geçmişi inceleyin; kararınız hâlâ geçerliyse yeniden kaydedin.";
+      return say("");
+    }
+    if (res.status === 422) {
+      const t = Array.isArray(d) && d[0] ? d[0].type : "";
+      if (t === "request_id_reused") st.pending = null;
+      return say(REVIEW_ERR[t] || `Kaydedilemedi: ${(Array.isArray(d) && d[0] && d[0].msg) || "geçersiz istek"}.`, "err");
+    }
+    if (res.status === 503) return say("Veritabanına şu an ulaşılamıyor. Birazdan tekrar kaydedin; aynı karar iki kez kaydedilmez.", "err");
+    if (res.status === 403) return say("Bu işlem için yetkiniz yok ya da oturum güvenlik anahtarı geçersiz; sayfayı yenileyin.", "err");
+    if (res.status === 404) return say("İhlal bulunamadı ya da erişim kapsamınız dışında.", "err");
+    say(`Kaydedilemedi (HTTP ${res.status}).`, "err");
+  };
+  loadHist();
+  return box;
 }
 
 /* --- İstatistikler --- */
@@ -901,7 +1117,7 @@ function drawChart(daily) {
   const iw = W - m.l - m.r, ih = Hh - m.t - m.b;
   const max = Math.max(...daily.map(x => x.verified)), step = niceStep(max), top = Math.ceil(max / step) * step;
   const svg = sv("svg", { viewBox: `0 0 ${W} ${Hh}`, role: "img",
-                          "aria-label": `Günlük doğrulanmış ihlal sayısı, ${daily.length} gün, en yüksek ${max}` });
+                          "aria-label": `Günlük kayıtlı ihlal sayısı, ${daily.length} gün, en yüksek ${max}` });
   const grid = sv("g", { class: "grid" });
   svg.append(grid);
   for (let v = 0; v <= top; v += step) {
@@ -931,11 +1147,14 @@ function drawChart(daily) {
 }
 function renderStats(d) {
   const inc = d.incidents, st = d.by_status;
-  const tiles = [["Doğrulanmış ihlal", inc.verified, "v"], ["Baret eksik", inc.helmet], ["Yelek eksik", inc.vest],
+  const tiles = [["Kayıtlı ihlal", inc.verified, "v"], ["Baret eksik", inc.helmet], ["Yelek eksik", inc.vest],
                  ["İkisi birden", inc.both], ["Şu an süren", st.active, "v"], ["Belirsiz / başlangıçsız", st.unknown + st.orphan, "w"],
                  ["Kapanan", st.closed, "o"], ...(TECH && d.events ? [["Ham olay kaydı", d.events.total]] : [])];
   $("sTiles").replaceChildren(...tiles.map(([label, n, cls]) =>
     el("div", { class: cls || null }, el("b", { text: fmtN(n) }), el("span", { text: label }))));
+  const rv = d.by_review_status || {};
+  $("sReview").replaceChildren(...[["UNREVIEWED", "w"], ["CONFIRMED_VIOLATION", "v"], ["FALSE_ALARM", "o"], ["INCONCLUSIVE", null]]
+    .map(([k, cls]) => el("div", { class: cls, "data-review": k }, el("b", { text: fmtN(rv[k]) }), el("span", { text: REVIEW[k] }))));
   drawChart(d.daily);
   $("sDailyTable").replaceChildren(table(["Gün", { text: "İhlal", class: "num" }, { text: "Baret eksik", class: "num" },
     { text: "Yelek eksik", class: "num" }], d.daily.map(x => el("tr", null, el("td", { text: fmtDay(x.day) }),
@@ -1046,7 +1265,7 @@ async function showRun(id) {
       ["Başlangıç", fmtDT(r.started_at)], ["Bitiş", r.finished_at ? fmtDT(r.finished_at) : "–"],
       ["Son canlılık", fmtDT(r.last_seen_at)], ["Döngü", r.loop_no ?? "–"],
       ["Video", r.width ? `${r.width}×${r.height}` + (r.fps ? ` · ${r.fps} kare/sn` : "") : "–"],
-      ["İhlaller", `${fmtN(r.verified_incidents)} doğrulanmış · ${fmtN(r.incident_count)} kayıt · ${fmtN(r.event_count)} olay`],
+      ["İhlaller", `${fmtN(r.verified_incidents)} başlangıcı kayıtlı · ${fmtN(r.incident_count)} kayıt · ${fmtN(r.event_count)} olay`],
       ["Kişiler", `${fmtN(r.person_count)} iz · ${fmtN(r.persons_with_violation)} tanesinde ihlal`],
       rep ? ["Rapor notları", [reasons || "Açık kalan ihlal yok", rep.unclosed_overflow ? ` · liste taşması: ${rep.unclosed_overflow}` : "",
               rep.orphan_events ? ` · başlangıçsız olay: ${rep.orphan_events}` : ""].join("")] : ["Rapor", "Henüz run raporu yok"],
@@ -1097,6 +1316,7 @@ $("hForm").onsubmit = e => { e.preventDefault(); loadHistory(false); };
 $("hReset").onclick = () => { $("hForm").reset(); H.run = null; $("hRunChip").hidden = true; loadHistory(false); };
 $("hRunChip").querySelector("button").onclick = () => { H.run = null; $("hRunChip").hidden = true; loadHistory(false); };
 $("hMore").querySelector("button").onclick = () => loadHistory(true);
+$("hQueue").onclick = () => { $("hForm").elements.review_status.value = "UNREVIEWED"; loadHistory(false); };   // FAZ 02-C
 $("sForm").onsubmit = e => { e.preventDefault(); loadStats(); };
 $("sReset").onclick = () => { $("sForm").elements.camera_id.value = ""; statsDefaultRange(); loadStats(); };
 $("rForm").onsubmit = e => { e.preventDefault(); loadRuns(false); };
@@ -1117,7 +1337,7 @@ let ME = null, CSRF = null, LIVE_OK = false, liveTimer = null;
 let SCORES = false, TECH = false, SESSION = 0;
 const ROLE_TR = { admin: "Yönetici", supervisor: "Kullanıcı", viewer: "İzleyici" };   // supervisor = "user" rolü
 function clearUserData() {         // önceki kullanıcının verisi (görüntüler dahil) gizli DOM'da kalmasın
-  for (const id of ["hTable", "rTable", "rCams", "sTiles", "sChart", "sCams", "sStatusTbl", "sDailyTable",
+  for (const id of ["hTable", "rTable", "rCams", "sTiles", "sChart", "sCams", "sStatusTbl", "sDailyTable", "sReview",
                     "detailBody", "peopleWrap", "covWrap"]) $(id).replaceChildren();
   for (const id of ["hStatus", "sStatus", "rStatus"]) setStatus(id, "");
   $("hMore").hidden = true; $("rMore").hidden = true; $("hRunChip").hidden = true;
@@ -1132,7 +1352,7 @@ function clearUserData() {         // önceki kullanıcının verisi (görüntü
   $("dlgImg").removeAttribute("src");
 }
 function showLogin(msg, isError = true) {
-  ME = null; CSRF = null; LIVE_OK = false; SCORES = false; TECH = false; SESSION++;
+  ME = null; CSRF = null; LIVE_OK = false; SCORES = false; TECH = false; REVIEW_OK = false; SESSION++;
   if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
   if (WS) { const w = WS; WS = null; w.close(); }
   if ($("detail").open) $("detail").close();
@@ -1146,8 +1366,9 @@ function showLogin(msg, isError = true) {
 }
 function startApp(me) {
   ME = me.user; CSRF = me.csrf_token; LIVE_OK = !!me.permissions.live; SCORES = !!me.permissions.model_scores;
-  TECH = !!me.permissions.technical; SESSION++;
+  TECH = !!me.permissions.technical; REVIEW_OK = !!me.permissions.review; SESSION++;
   $("loginView").hidden = true; $("appTabs").hidden = false; $("userBox").hidden = false;
+  $("hQueue").hidden = !REVIEW_OK;
   $("userName").textContent = `${ME.username} · ${ROLE_TR[ME.role] || ME.role}`;
   $("tab-live").hidden = !LIVE_OK;
   $("tab-runs").hidden = !TECH;

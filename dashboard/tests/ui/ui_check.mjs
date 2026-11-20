@@ -97,6 +97,12 @@ async function nodeLogin(base, user) {
   if (!r.ok) throw new Error(`node giriş ${r.status}`);
   return r.headers.get("set-cookie").split(";")[0];
 }
+async function nodeSession(base, user) {     // FAZ 02-C: yazma uçları için çerez + CSRF (başka bir inceleyici gibi)
+  const r = await fetch(base + "/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json",
+    Origin: base }, body: JSON.stringify({ username: user, password: UI_PASS }) });
+  if (!r.ok) throw new Error(`node giriş ${r.status}`);
+  return { cookie: r.headers.get("set-cookie").split(";")[0], csrf: (await r.json()).csrf_token };
+}
 const ADMIN_COOKIE = await nodeLogin(FULL, "ui_admin");
 const api = async (base, path) => (await fetch(base + path, { headers: { cookie: ADMIN_COOKIE } })).json();
 const summary = await api(FULL, "/api/history/summary");
@@ -258,7 +264,7 @@ await check("İstatistikler: kutucuklar API özetiyle aynı", async () => {
   const s = await api(FULL, `/api/history/summary?${new URLSearchParams(await ev(`
     const f = document.getElementById("sForm"); return { from: dayStartISO(f.elements.from.value), to: dayStartISO(f.elements.to.value, 1), tz: TZ };`))}`);
   const tiles = await ev(`return Object.fromEntries([...document.querySelectorAll("#sTiles div")].map(d => [d.querySelector("span").textContent, d.querySelector("b").textContent]));`);
-  const want = { "Doğrulanmış ihlal": s.incidents.verified, "Baret eksik": s.incidents.helmet, "Yelek eksik": s.incidents.vest,
+  const want = { "Kayıtlı ihlal": s.incidents.verified, "Baret eksik": s.incidents.helmet, "Yelek eksik": s.incidents.vest,
     "İkisi birden": s.incidents.both, "Şu an süren": s.by_status.active, "Belirsiz / başlangıçsız": s.by_status.unknown + s.by_status.orphan,
     "Kapanan": s.by_status.closed, "Ham olay kaydı": s.events.total };
   for (const [k, v] of Object.entries(want)) assert(tiles[k] === v.toLocaleString("tr-TR"), `${k}: ${tiles[k]} != ${v}`);
@@ -317,6 +323,166 @@ await check("Run detayı -> 'Bu run'ın ihlallerini listele' geçmişi run'a gö
   return s;
 });
 
+// ================================================================ insan incelemesi (FAZ 02-C)
+// Bu bölüm veri değiştirir (karar yazar); sayım kontrolleri yukarıda bitti. Hedef: cam1'deki snapshot'lı kapalı ihlal.
+const RV = "#detailBody .review";
+const REV_INC = (await api(FULL, "/api/history/incidents?status=closed&camera_id=cam1&limit=200")).items.find(i => i.snapshot);
+const revHistory = async () => (await api(FULL, `/api/history/incidents/${REV_INC.incident_id}/reviews`)).history;
+async function wrapReviewFetch() {           // sayfadaki karar POST'larının request_id'leri; istenirse yanıt "kaybolur"
+  await ev(`if (!window.__rvWrapped) { const F = window.fetch; window.__rvPosts = []; window.__rvDropNext = false;
+      window.fetch = function (u, o) {
+        if (o && o.method === "POST" && String(u).endsWith("/review")) {
+          window.__rvPosts.push(JSON.parse(o.body).request_id);
+          if (window.__rvDropNext) { window.__rvDropNext = false;      // sunucu işler, yanıt istemciye ulaşmaz
+            return F.call(this, u, o).then(() => { throw new TypeError("simüle ağ kopması"); }); }
+        }
+        return F.call(this, u, o); };
+      window.__rvWrapped = true; }
+    window.__rvPosts.length = 0; return true;`);
+}
+async function openReview(id) {
+  await ev(`const tr = document.querySelector('#hTable tr[data-incident="${id}"]');
+    if (tr) tr.querySelector("button").click(); else showIncident(${JSON.stringify(id)}); return true;`);
+  await waitFor(`document.getElementById("detail").open && document.querySelector("${RV} .rv-now .rv")`);
+  await waitFor(`!document.querySelector("${RV}").textContent.includes("yükleniyor")`);
+}
+const rvState = () => ev(`const r = document.querySelector("${RV}"), m = r.querySelector(".msg");
+  return { badge: r.querySelector(".rv-now .rv")?.textContent, now: r.querySelector(".rv-now").textContent,
+    nul: /null|undefined/.test(r.textContent),
+    reason: r.querySelector(".rv-reason")?.textContent || "", msg: m ? m.textContent : "", ok: m ? m.classList.contains("ok") : false,
+    conflict: r.querySelector(".conflict:not([hidden])")?.textContent || "", form: !!r.querySelector("form"),
+    hist: [...r.querySelectorAll("ol.rv-hist li")].map(li => li.textContent), posts: window.__rvPosts ? [...window.__rvPosts] : [] };`);
+async function decide(status, note, clicks = 1) {
+  await ev(`const f = document.querySelector("${RV} form");
+    f.querySelectorAll("input[name=decision]").forEach(x => { x.checked = x.value === ${JSON.stringify(status)}; });
+    f.elements.note.value = ${JSON.stringify(note)}; f.elements.note.dispatchEvent(new Event("input"));
+    const b = f.querySelector("button[type=submit]"); for (let i = 0; i < ${clicks}; i++) b.click(); return true;`);
+}
+const settled = () => waitFor(`(m => m && m.textContent && m.textContent !== "Kaydediliyor…")(document.querySelector("${RV} .msg"))
+  || document.querySelector("${RV} .conflict:not([hidden])")`);
+
+await viewport(1400, 1000);
+await go(`${FULL}/#history`);
+await idle("hStatus");
+await check("İnceleme (FAZ 02-C): her satırda ayrı inceleme rozeti, başlangıçta 'İncelenmedi', otomatik durumdan ayrı", async () => {
+  const r = await ev(`const rv = [...document.querySelectorAll("#hTable tbody td.rv-cell .rv")];
+    return { n: rv.length, rows: document.querySelectorAll("#hTable tbody tr").length, txt: [...new Set(rv.map(x => x.textContent))],
+      pillMix: rv.some(x => x.classList.contains("pill")), head: [...document.querySelectorAll("#hTable th")].map(x => x.textContent) };`);
+  assert(r.n === r.rows && r.n > 0 && JSON.stringify(r.txt) === '["İncelenmedi"]' && !r.pillMix && r.head.includes("İnceleme"),
+    JSON.stringify(r));
+  return `${r.n} satır`;
+});
+await check("İnceleme: 'İnceleme bekleyenler' kuyruğu UNREVIEWED filtresiyle API sayısını veriyor", async () => {
+  const want = (await api(FULL, "/api/history/summary")).by_review_status.UNREVIEWED;
+  await ev(`document.getElementById("hQueue").click(); return true;`); await idle("hStatus");
+  const s = await text("#hStatus"), v = await ev(`return document.querySelector("#hForm select[name=review_status]").value;`);
+  assert(v === "UNREVIEWED" && s.startsWith(`${want} ihlal`), `${v} '${s}' (beklenen ${want})`);
+  await ev(`document.getElementById("hReset").click(); return true;`); await idle("hStatus");
+  return s;
+});
+await check("Karar paneli: 3 karar + açıklama, 500 karakter sayacı, kişisel veri uyarısı, adaylık açıklaması", async () => {
+  await wrapReviewFetch();
+  await openReview(REV_INC.incident_id);
+  const p = await ev(`const r = document.querySelector("${RV}"), t = r.querySelector("textarea");
+    return { opts: [...r.querySelectorAll("input[name=decision]")].map(x => x.value), checked: !!r.querySelector("input[name=decision]:checked"),
+      max: t.getAttribute("maxlength"), count: r.querySelector(".count").textContent, pii: r.querySelector(".pii").textContent,
+      cand: r.querySelector(".cand").textContent, label: r.querySelector(".field").textContent, hist: r.textContent.includes("Henüz karar verilmedi") };`);
+  assert(JSON.stringify(p.opts) === '["CONFIRMED_VIOLATION","FALSE_ALARM","INCONCLUSIVE"]' && !p.checked && p.max === "500"
+    && p.count === "0 / 500" && p.pii.includes("kişisel veri") && p.cand.includes("eğitim verisi olmaz")
+    && p.label.includes("isteğe bağlı") && p.hist, JSON.stringify(p));
+  await ev(`const t = document.querySelector("${RV} textarea"); t.value = "abc"; t.dispatchEvent(new Event("input")); return true;`);
+  assert((await text(`${RV} .count`)) === "3 / 500", "sayaç güncellenmedi");
+  await shot("14_inceleme_panel");
+});
+await check("Karar: seçim yapılmadan gönderilmiyor (istek yok)", async () => {
+  await ev(`const f = document.querySelector("${RV} form"); f.querySelector("button[type=submit]").click(); return true;`);
+  const s = await rvState();
+  assert(s.msg === "Bir karar seçin." && s.posts.length === 0, JSON.stringify(s));
+});
+await check("Karar: 'Yanlış alarm' + gerekçe kaydedildi; çift tıklama tek karar; panel, liste ve geçmiş güncellendi; HTML metin", async () => {
+  await decide("FALSE_ALARM", "Gölge algılandı <b>kalın değil</b>", 2);
+  await settled();
+  const s = await rvState(), h = await revHistory();
+  const row = await ev(`return document.querySelector('#hTable tr[data-incident="${REV_INC.incident_id}"] td.rv-cell .rv')?.textContent;`);
+  const bold = await ev(`return !!document.querySelector("${RV} b");`);
+  assert(s.ok && s.msg === "Karar kaydedildi." && s.badge === "Yanlış alarm" && s.now.includes("ui_admin") && !s.nul,
+    JSON.stringify(s));
+  assert(h.length === 1 && h[0].status === "FALSE_ALARM" && h[0].note === "Gölge algılandı <b>kalın değil</b>", JSON.stringify(h));
+  assert(new Set(s.posts).size === 1 && row === "Yanlış alarm" && !bold && s.hist.length === 1
+    && s.reason.includes("<b>kalın değil</b>"), JSON.stringify({ posts: s.posts, row, bold, hist: s.hist }));
+  await shot("15_inceleme_kaydedildi");
+  return `POST ${s.posts.length}, kimlik ${new Set(s.posts).size}`;
+});
+await check("Karar değiştirme: gerekçesiz istemcide durur; gerekçeyle v2, önceki karar geçmişte", async () => {
+  await wrapReviewFetch();
+  const lbl = await ev(`return document.querySelector("${RV} .field").textContent;`);
+  await decide("CONFIRMED_VIOLATION", "   ");
+  const s1 = await rvState();
+  assert(lbl.includes("zorunlu") && s1.msg.includes("gerekçe") && s1.posts.length === 0, JSON.stringify({ lbl, s1 }));
+  await decide("FALSE_ALARM", "aynı karar");
+  const s2 = await rvState();
+  assert(s2.msg.includes("zaten bu durumda") && s2.posts.length === 0, JSON.stringify(s2));
+  await decide("CONFIRMED_VIOLATION", "Yeniden bakıldı: baret yok");
+  await settled();
+  const s3 = await rvState(), h = await revHistory();
+  assert(s3.ok && s3.badge === "İhlal doğrulandı" && h.length === 2 && h[1].previous_status === "FALSE_ALARM"
+    && s3.hist.length === 2 && s3.hist[0].includes("önceki: Yanlış alarm"), JSON.stringify({ s3, h }));
+});
+await check("Çakışma (409): başka inceleyicinin kararı gösteriliyor; kullanıcı gözden geçirip yeniden kaydedebiliyor", async () => {
+  const other = await nodeSession(FULL, "ui_cam1");                 // kapsamı cam1 olan ikinci inceleyici
+  const cur = (await revHistory()).at(-1).version;
+  const w = await fetch(FULL + `/api/history/incidents/${REV_INC.incident_id}/review`, { method: "POST",
+    headers: { cookie: other.cookie, "X-CSRF-Token": other.csrf, "Content-Type": "application/json", Origin: FULL },
+    body: JSON.stringify({ status: "INCONCLUSIVE", expected_version: cur, request_id: crypto.randomUUID(),
+                           note: "Diğer inceleyici: görüntü bulanık" }) });
+  assert(w.status === 200, `ikinci inceleyici yazamadı: ${w.status}`);
+  await wrapReviewFetch();
+  await decide("FALSE_ALARM", "Benim kararım: yelek var");          // panel hâlâ eski sürümü biliyor
+  await settled();
+  const s = await rvState();
+  assert(s.conflict.includes("ui_cam1") && s.conflict.includes("Karar verilemedi") && s.badge === "Karar verilemedi" && !s.nul
+    && s.hist.length === 3 && (await revHistory()).length === 3, JSON.stringify(s));
+  const kept = await ev(`const f = document.querySelector("${RV} form");
+    return [f.querySelector("input[name=decision]:checked")?.value, f.elements.note.value];`);
+  assert(kept[0] === "FALSE_ALARM" && kept[1] === "Benim kararım: yelek var", JSON.stringify(kept));
+  await shot("16_inceleme_cakisma");
+  await ev(`document.querySelector("${RV} form button[type=submit]").click(); return true;`);
+  await waitFor(`document.querySelector("${RV} .msg").textContent === "Karar kaydedildi."`);
+  const h = await revHistory(), s2 = await rvState();
+  assert(h.length === 4 && h[3].status === "FALSE_ALARM" && h[3].previous_status === "INCONCLUSIVE" && !s2.conflict
+    && new Set(s2.posts).size === 2, JSON.stringify({ h: h.map(x => x.status), posts: s2.posts }));
+  return s.conflict.slice(0, 140);
+});
+await check("Ağ kopması: yanıtı kaybolan karar aynı request_id ile yeniden gönderilince ikinci kez kaydedilmiyor", async () => {
+  await wrapReviewFetch();
+  await ev(`window.__rvDropNext = true; return true;`);
+  await decide("INCONCLUSIVE", "Ağ testi: karar verilemedi");
+  await settled();
+  const s1 = await rvState();
+  assert(s1.msg.includes("ulaşılamadı") && (await revHistory()).length === 5, JSON.stringify(s1));   // sunucu işledi
+  await ev(`document.querySelector("${RV} form button[type=submit]").click(); return true;`);
+  await waitFor(`document.querySelector("${RV} .msg").textContent === "Bu karar zaten kaydedilmişti."`);
+  const s2 = await rvState(), h = await revHistory();
+  assert(h.length === 5 && s2.posts.length === 2 && s2.posts[0] === s2.posts[1] && s2.badge === "Karar verilemedi",
+    JSON.stringify({ n: h.length, posts: s2.posts, badge: s2.badge }));
+  await ev(`document.getElementById("detailClose").click(); return true;`);
+  return `aynı kimlik ${s2.posts[0].slice(0, 8)}`;
+});
+await check("İstatistikler: insan incelemesi kutusu API ile aynı; otomatik 'Kayıtlı ihlal' sayısı değişmedi", async () => {
+  await ev(`document.getElementById("tab-stats").click(); return true;`); await idle("sStatus");
+  const q = new URLSearchParams(await ev(`const f = document.getElementById("sForm");
+    return { from: dayStartISO(f.elements.from.value), to: dayStartISO(f.elements.to.value, 1), tz: TZ };`));
+  const s = await api(FULL, `/api/history/summary?${q}`);
+  const t = await ev(`return Object.fromEntries([...document.querySelectorAll("#sReview div")].map(d => [d.dataset.review, d.querySelector("b").textContent]));`);
+  const auto = await ev(`return [...document.querySelectorAll("#sTiles div")].find(d => d.querySelector("span").textContent === "Kayıtlı ihlal")?.querySelector("b").textContent;`);
+  for (const k of ["UNREVIEWED", "CONFIRMED_VIOLATION", "FALSE_ALARM", "INCONCLUSIVE"])
+    assert(t[k] === s.by_review_status[k].toLocaleString("tr-TR"), `${k}: ${t[k]} != ${s.by_review_status[k]}`);
+  assert(s.by_review_status.INCONCLUSIVE === 1 && auto === s.incidents.verified.toLocaleString("tr-TR")
+    && s.incidents.verified === summary.incidents.verified, JSON.stringify({ t, auto, v: s.incidents.verified }));
+  await shot("17_istatistik_inceleme");
+  return JSON.stringify(t);
+});
+
 // ================================================================ 390 px mobil
 await viewport(390, 844, true);
 for (const [tab, idx] of [["live", "06"], ["history", "07"], ["stats", "08"], ["runs", "09"]]) {
@@ -339,6 +505,19 @@ await check("390px: detay penceresi ekrana sığıyor", async () => {
   assert(!r.over && !r.nul, "değer taşması veya null metni: " + JSON.stringify(r));
   await shot("10_detay_390");
   assert(r.l >= 0 && r.r <= r.w, JSON.stringify(r));
+});
+await check("390px (FAZ 02-C): karar paneli pencereye sığıyor, seçenekler ve not alanı taşmıyor", async () => {
+  await ev(`document.getElementById("detailClose").click(); return true;`);
+  await openReview(REV_INC.incident_id);
+  await ev(`document.querySelector("${RV} form").scrollIntoView(); return true;`);
+  const r = await ev(`const b = document.getElementById("detail").getBoundingClientRect();
+    const over = [...document.querySelectorAll("${RV} label, ${RV} textarea, ${RV} button, ${RV} li, ${RV} .rv-now")]
+      .filter(x => x.getBoundingClientRect().right > b.right + 1).map(x => x.tagName);
+    return { over, l: b.left, r: b.right, w: innerWidth, sw: document.getElementById("detail").scrollWidth,
+             cw: document.getElementById("detail").clientWidth };`);
+  await shot("19_inceleme_390");
+  await ev(`document.getElementById("detailClose").click(); return true;`);
+  assert(!r.over.length && r.l >= 0 && r.r <= r.w && r.sw <= r.cw + 1, JSON.stringify(r));
 });
 
 // ================================================================ roller (FAZ 6)
@@ -369,13 +548,40 @@ await check("Viewer: #live adresi bile istatistiğe düşer; görüntü ve canl�
   assert(g.restricted >= 1 && g.thumbs === 0 && JSON.stringify(codes) === "[403,403,403]", JSON.stringify({ g, codes }));
   return JSON.stringify(codes);
 });
+await check("Viewer (FAZ 02-C): inceleme sonucu salt okunur; karar formu, inceleyen adı ve gerekçe yok; yazma ve geçmiş API'si 403", async () => {
+  const row = await ev(`return document.querySelector('#hTable tr[data-incident="${REV_INC.incident_id}"] td.rv-cell')?.textContent;`);
+  await openReview(REV_INC.incident_id);
+  const v = await ev(`const r = document.querySelector("${RV}");
+    return { form: !!r.querySelector("form"), ta: !!r.querySelector("textarea"), txt: r.textContent,
+      queue: document.getElementById("hQueue").hidden };`);
+  const codes = await ev(`const p = "/api/history/incidents/${REV_INC.incident_id}";
+    const w = await fetch(p + "/review", { method: "POST", headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF },
+      body: JSON.stringify({ status: "FALSE_ALARM", expected_version: 5, request_id: crypto.randomUUID() }) });
+    return [w.status, (await fetch(p + "/reviews")).status];`);
+  await shot("18_viewer_inceleme");
+  await ev(`document.getElementById("detailClose").click(); return true;`);
+  assert(row && row.startsWith("Karar verilemedi") && !v.form && !v.ta && v.queue && v.txt.includes("Karar verilemedi")
+    && !/ui_admin|ui_cam1|Ağ testi|Gerekçe:|null|undefined/.test(v.txt) && JSON.stringify(codes) === "[403,403]",
+    JSON.stringify({ row, v, codes }));
+  return JSON.stringify(codes);
+});
 await check("Kamera kapsamı (yalnız cam1): geçmişte başka kamera görünmüyor", async () => {
   await uiLogout(); await uiLogin("ui_cam1");
   await waitFor(`!document.getElementById("appTabs").hidden`);
   await ev(`document.getElementById("tab-history").click(); return true;`); await idle("hStatus");
   const cams = await ev(`return [...new Set([...document.querySelectorAll("#hTable tbody tr td:nth-child(2) .why")].map(x => x.textContent.split(" ")[0]))];`);
   assert(JSON.stringify(cams) === '["cam1"]', cams);
+});
+await check("Kamera kapsamı (FAZ 02-C): cam1 inceleyicisi kendi kamerasında karar verebiliyor, kapsam dışı ihlale yazamıyor (404)", async () => {
+  await openReview(REV_INC.incident_id);
+  const f = await ev(`return !!document.querySelector("${RV} form") && !document.getElementById("hQueue").hidden;`);
+  const out = (await api(FULL, "/api/history/incidents?camera_id=cam2&limit=5")).items[0].incident_id;
+  const code = await ev(`return (await fetch("/api/history/incidents/${out}/review", { method: "POST",
+    headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF },
+    body: JSON.stringify({ status: "FALSE_ALARM", expected_version: 0, request_id: crypto.randomUUID() }) })).status;`);
+  await ev(`document.getElementById("detailClose").click(); return true;`);
   await uiLogout();
+  assert(f && code === 404, JSON.stringify({ f, code }));
 });
 
 // ================================================================ boş veri ve DB hatası

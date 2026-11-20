@@ -23,6 +23,8 @@ otomatik disiplin/yaptırım, performans takibi, ses kaydı, işyeri dışı izl
 | Kişi (iz) raporu | Dolaylı | DB | süresiz | viewer+ |
 | Kullanıcı hesabı | Evet (çalışan/yetkili) | `app_users` | hesap süresince | admin |
 | Denetim kaydı (kullanıcı, IP, olay) | Evet | `audit_log` | süresiz | admin |
+| İnsan inceleme kararı, inceleyen, zaman | Evet (inceleyen çalışan) | `incident_reviews`, `incident_review_history` | süresiz, yalnız ekleme (geçmiş düzeltilemez) | sonuç ve zaman viewer+; inceleyen ve gerekçe supervisor+, kapsamlı |
+| İnceleme gerekçesi (serbest metin, ≤ 500 karakter) | Olabilir (yazan kişiye bağlı) | aynı tablolar | süresiz, düzeltilemez | supervisor+, kapsamlı |
 
 Biyometrik işleme yapılmaz (yüz şablonu çıkarılmaz). Görüntüler yine de kişisel veridir.
 
@@ -62,5 +64,8 @@ denetim kaydının kurcalanmaya dayanıklı (WORM) saklanması.
 ## İnsan inceleme akışı (önerilen)
 
 Uyarı → supervisor görüntüyü inceler → gerçek ihlalse **yerinde, sözlü İSG müdahalesi** (eğitim/uyarı) → yanlış alarmsa
-not edilir. Sistem çıktısı tek başına disiplin işlemine dayanak yapılmaz; model hatalı olabilir (FAZ 8 ölçümü
+not edilir. FAZ 02-C: karar arayüzde verilir (İhlal detayı → "İnsan incelemesi": ihlal doğrulandı / yanlış alarm / karar
+verilemedi). Gerekçe alanının altında kişisel veri yazılmaması uyarısı gösterilir; gerekçe ve karar geçmişi silinmez ve
+düzeltilmez, bu yüzden saklama süresi kararı (madde 4) bu tabloları da kapsamalıdır. "Etiketleme adayı" işareti
+görüntüyü eğitim verisine dönüştürmez; aktarım için ayrı onay ve süreç tanımlanmadı. Sistem çıktısı tek başına disiplin işlemine dayanak yapılmaz; model hatalı olabilir (FAZ 8 ölçümü
 yapılmadı). Kamera/sistem arızasında mevcut İSG prosedürü aynen geçerlidir.
