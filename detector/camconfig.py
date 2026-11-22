@@ -13,6 +13,10 @@ Akış (canlı yeniden yükleme YOK — dedektör kaynak listesini yalnız açı
   3. Operatör dedektörü yeniden başlatır (`supervisor.py stop` + `supervisor.py run`). Dedektör her karede uyguladığı
      config_version'ı bildirir; dashboard istenenle aynıysa APPLIED gösterir.
 
+FAZ 06-D.1: VIDEO_SOURCES/SOURCE_n kaynakları için (store modunda) STORE_CREDENTIAL_CAMERAS=kimlik,... — bu kameraların
+adresi kimlik bilgisizdir; kayıt açılışta doğrulanır ve kamera süreci kendi kaydını okur (legacy_store_cameras,
+worker_source; geçiş: credops.migrate / clean_env).
+
 Kimlik bilgisi dashboard'a ve cameras.json'a HİÇ yazılmaz: detector/.env (mevcut gizli bilgi dosyası) içinde
 `CAMERA_CRED_<kamera_kimliği>=kullanici:parola`. Hiçbir çıktıya kimlik bilgisi veya tam adres yazılmaz.
 
@@ -32,7 +36,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from urllib.parse import parse_qsl, quote
+from urllib.parse import parse_qsl, quote, unquote_to_bytes, urlsplit
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -273,6 +277,134 @@ def worker_source(camera_id: str, source: str, store=None) -> str:
     return f"{scheme}://{quote(cred[0], safe='')}:{quote(cred[1], safe='')}@{rest}"
 
 
+def add_store_cameras(cids: list) -> None:
+    """Depodan okuyacak kameraları mevcut listeye ekler (yönetilen + FAZ 06-D.1 eski kaynaklar)."""
+    if cids:
+        try:
+            cur = json.loads(os.environ.get(STORE_ENV) or "[]")
+        except ValueError:
+            cur = []
+        publish_store_cameras(sorted(set(cur) | set(cids)))
+
+
+# ---------------------------------------------------------------- FAZ 06-D.1: eski VIDEO_SOURCES kaynakları
+SOURCE_KEY = re.compile(r"^(?:YOUTUBE|SOURCE)_(\d+)$")
+STORE_CAMERAS_KEY = "STORE_CREDENTIAL_CAMERAS"
+
+
+def env_source_items(env) -> list:
+    """Dedektörün .env kaynak listesi: VIDEO_SOURCES (virgülle) + YOUTUBE_n/SOURCE_n (numara sırasıyla). TEK
+    ayrıştırıcı: detector.parse_sources ve geçiş/temizlik araçları bunu kullanır (kimlik/sıra iki yerde ayrı
+    hesaplanmaz)."""
+    raw = [x.strip() for x in (env.get("VIDEO_SOURCES") or "").split(",") if x.strip()]
+    numbered = []
+    for k, v in env.items():
+        m = SOURCE_KEY.match(k)
+        if m and v.strip():
+            numbered.append((int(m.group(1)), v.strip()))
+    return raw + [v for _, v in sorted(numbered)]
+
+
+def embedded_secret(source) -> bool:
+    """Adres içinde kimlik bilgisi (kullanıcı bilgisi '@' veya hassas sorgu parametresi) var mı? Değer okunmaz."""
+    s = str(source).strip()
+    if "://" not in s:
+        return False
+    try:
+        p = urlsplit(s)
+    except ValueError:
+        return "@" in s.split("://", 1)[1].split("/", 1)[0]
+    return "@" in p.netloc or any(k.lower() in SENSITIVE_KEYS for k, _ in parse_qsl(p.query, keep_blank_values=True))
+
+
+def split_embedded(source: str):
+    """FAZ 06-D.1: 'rtsp[s]://kullanici:parola@host[:port]/yol[?sorgu]' -> (kimlik bilgisiz adres, kullanıcı, parola).
+    Kullanıcı/parola percent-decoding ile çözülür (OpenCV 4.10/FFmpeg adresteki kullanıcı bilgisini böyle çözer —
+    sahte RTSP sunucusuyla ölçüldü; worker_source yeniden kodlar -> kameraya giden bilgi aynıdır). Adresin geri kalanı
+    (host, port, yol, sorgu, fragment) BAYT BAYT korunur. Belirsiz/desteklenmeyen her biçim ConfigError (sabit kod;
+    içerik yok) — tahminle dönüştürülmez:
+      scheme_unsupported (rtsp/rtsps dışı), userinfo_ambiguous (birden fazla '@': urllib son, FFmpeg ilk '@'i kullanır),
+      username_missing / password_missing, encoding_invalid (geçersiz UTF-8 kaçışı), credential_invalid (kontrol
+      karakteri), host_invalid / port_invalid / url_invalid, query_secret_unsupported (token vb. sorgu parametresi:
+      depo yalnız kullanıcı/parola tutar)."""
+    s = str(source).strip()
+    try:
+        p = urlsplit(s)
+    except ValueError:
+        raise ConfigError("url_invalid") from None
+    if p.scheme.lower() not in SCHEMES:
+        raise ConfigError("scheme_unsupported")
+    if any(k.lower() in SENSITIVE_KEYS for k, _ in parse_qsl(p.query, keep_blank_values=True)):
+        raise ConfigError("query_secret_unsupported")
+    if p.netloc.count("@") != 1:
+        raise ConfigError("userinfo_ambiguous" if p.netloc.count("@") > 1 else "no_embedded_credential")
+    userinfo, _, hostport = p.netloc.partition("@")
+    user_raw, sep, pw_raw = userinfo.partition(":")
+    if not user_raw:
+        raise ConfigError("username_missing")
+    if not sep or not pw_raw:
+        raise ConfigError("password_missing")
+    try:
+        user, pw = (unquote_to_bytes(x).decode("utf-8") for x in (user_raw, pw_raw))
+    except UnicodeDecodeError:
+        raise ConfigError("encoding_invalid") from None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in user + pw):
+        raise ConfigError("credential_invalid")
+    try:
+        port = p.port
+    except ValueError:
+        raise ConfigError("port_invalid") from None
+    if not valid_host(p.hostname):
+        raise ConfigError("host_invalid")
+    i = s.find("://") + 3
+    if s[i:i + len(p.netloc)] != p.netloc:
+        raise ConfigError("url_invalid")
+    clean = s[:i] + hostport + s[i + len(p.netloc):]
+    q = urlsplit(clean)                                       # doğrulama: yalnız kullanıcı bilgisi çıkarıldı
+    if q.username is not None or "@" in q.netloc or (q.scheme, q.hostname, q.port, q.path, q.query, q.fragment) != \
+            (p.scheme, p.hostname, port, p.path, p.query, p.fragment):
+        raise ConfigError("url_invalid")
+    return clean, user, pw
+
+
+def store_camera_ids(env: dict | None = None) -> list:
+    """STORE_CREDENTIAL_CAMERAS=kimlik1,kimlik2 — VIDEO_SOURCES/SOURCE_n'de kimlik bilgisi depoda olan kameralar."""
+    env = _env() if env is None else env
+    ids = [x.strip() for x in (env.get(STORE_CAMERAS_KEY) or "").split(",") if x.strip()]
+    if any(not CAMERA_ID.match(x) for x in ids) or len(set(ids)) != len(ids):
+        raise ConfigError("store_cameras_invalid")
+    return ids
+
+
+def legacy_store_cameras(entries, env: dict | None = None, store=None) -> list:
+    """Dedektör açılışı (FAZ 06-D.1): STORE_CREDENTIAL_CAMERAS'taki her kamera için — store modu şart, kamera kaynak
+    listesinde olmalı (yazım hatası başka kameraya bağlanmaz), adresi rtsp/rtsps ve kimlik bilgisiz olmalı (adreste
+    hâlâ bilgi varsa hangisinin geçerli olduğu belirsizdir), depoda kaydı olmalı. Herhangi biri -> ConfigError (kod 2;
+    .env'e veya anonim bağlantıya düşülmez). Döner: kimlikler (kamera süreçleri kendi kaydını okur)."""
+    env = _env() if env is None else env
+    ids = store_camera_ids(env)
+    if not ids:
+        return []
+    if credential_source(env) != "store":
+        raise ConfigError("store_cameras_require_store_mode", ids[0])
+    by_id = {cid: src for cid, _name, src in entries}
+    for cid in ids:
+        src = by_id.get(cid)
+        if src is None:
+            raise ConfigError("store_camera_unknown", cid)
+        try:
+            scheme = urlsplit(str(src).strip()).scheme.lower()
+        except ValueError:
+            raise ConfigError("url_invalid", cid) from None
+        if scheme not in SCHEMES:
+            raise ConfigError("scheme_unsupported", cid)
+        if embedded_secret(src):
+            raise ConfigError("source_has_userinfo", cid)
+        if store_credential(cid, store) is None:
+            raise ConfigError("credential_missing", cid)
+    return ids
+
+
 def publish_versions(versions: dict) -> None:
     """Kamera süreçleri (mp spawn) ortamı devralır: her kare meta'sına config_version eklenir."""
     os.environ[VERSIONS_ENV] = json.dumps(versions, separators=(",", ":"))
@@ -444,10 +576,15 @@ def main(argv=None) -> int:
     c.add_argument("--env-file", help="varsayılan: dedektörün .env dosyası")
     c.add_argument("--apply", action="store_true")
     c.add_argument("--replace-existing", action="store_true", help="depoda farklı değer varsa bilinçli değiştir")
-    c = sub.add_parser("clean-env-credentials", help=".env'den düz metin satırlarını kaldır (ayrı, onaylı)")
+    c.add_argument("--confirm-id", action="append", default=[], metavar="KİMLİK",
+                   help="türetilmiş (sıra/adres) kimliği dashboard'da doğruladım (VIDEO_SOURCES; tekrarlanabilir)")
+    c = sub.add_parser("clean-env-credentials", help=".env'den düz metin kimlik bilgisini kaldır (ayrı, onaylı)")
     c.add_argument("--env-file")
     c.add_argument("--apply", action="store_true")
     c.add_argument("--inventory", action="append", default=[], help="düz metin kopya aranacak ek klasör (yalnız ad)")
+    c.add_argument("--confirm-id", action="append", default=[], metavar="KİMLİK")
+    c.add_argument("--camera", action="append", default=[], metavar="KİMLİK",
+                   help="yalnız bu kameranın adresini temizle (kamera kamera geçiş; CAMERA_CRED_* satırlarına dokunmaz)")
     a = ap.parse_args(argv)
     if a.cmd in ("set-credential", "credential-status", "remove-credential", "migrate-credentials",
                  "clean-env-credentials"):
@@ -460,8 +597,9 @@ def main(argv=None) -> int:
         if a.cmd == "remove-credential":
             return credops.remove_credential(a.camera_id)
         if a.cmd == "migrate-credentials":
-            return credops.migrate(envf, apply=a.apply, replace_existing=a.replace_existing)
-        return credops.clean_env(envf, apply=a.apply, inventory_dirs=a.inventory)
+            return credops.migrate(envf, apply=a.apply, replace_existing=a.replace_existing, confirm_ids=a.confirm_id)
+        return credops.clean_env(envf, apply=a.apply, inventory_dirs=a.inventory, confirm_ids=a.confirm_id,
+                                 cameras=a.camera)
     path = Path(a.file) if a.file else (config_path() or HERE / "cameras.json")
     if a.cmd == "sync":
         return sync(path, dry_run=a.dry_run)

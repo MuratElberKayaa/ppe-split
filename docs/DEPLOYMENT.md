@@ -155,6 +155,31 @@ cd detector
   hesapta yeniden girilir. Depo yedeklenmez/taşınmaz; kurtarma = parolayı yeniden girmek (ayrıntı:
   `docs/productization/PHASE_06D_SECURE_CREDENTIALS_REPORT.md`). Parola değişince dedektör kendiliğinden yeniden
   başlamaz: kamerayı/dedektörü yeniden başlatın.
+- **Adrese gömülü eski kimlik bilgisi (FAZ 06-D.1):** `VIDEO_SOURCES`/`SOURCE_n` içindeki
+  `rtsp://kullanici:parola@host/...` kaynakları da depoya taşınabilir. Kaynaklar dedektörle aynı ayrıştırıcı ve kimlik
+  kuralıyla çözümlenir; yalnız kimliği kesin olanlar (açık `[kimlik]` öneki veya operatörün dashboard'da doğrulayıp
+  `--confirm-id <kimlik>` ile onayladığı sıra/adres kimliği) ve biçimi desteklenenler taşınır. Belirsiz eşleşme
+  (aynı kamera iki kimlikle, aynı kimliğe farklı `CAMERA_CRED_`, yönetilen kamerayla çakışma) ve desteklenmeyen biçim
+  (sorguda token/parola, birden fazla `@`, rtsp dışı şema, eksik kullanıcı/parola, geçersiz kodlama) raporlanır,
+  **dönüştürülmez**. Prosedür (kamera kamera önerilir):
+
+  ```powershell
+  .venv\Scripts\python camconfig.py migrate-credentials                       # kuru çalıştırma: sayılar ve nedenler
+  .venv\Scripts\python camconfig.py migrate-credentials --apply [--confirm-id cam3]   # depoya yaz (TAŞI); .env değişmez
+  # detector\.env içine CAMERA_CREDENTIAL_SOURCE=store (gömülü adresler aynen çalışmaya devam eder)
+  .venv\Scripts\python camconfig.py clean-env-credentials --camera giris        # kuru çalıştırma
+  .venv\Scripts\python camconfig.py clean-env-credentials --camera giris --apply   # adres temizlenir (SİL)
+  .venv\Scripts\python supervisor.py stop ; .venv\Scripts\python supervisor.py run  # kamerayı doğrula, sonra sıradaki
+  ```
+
+  Temizlik adresten yalnız kullanıcı bilgisini çıkarır (host, port, yol, sorgu bayt bayt korunur), kimliği
+  `STORE_CREDENTIAL_CAMERAS`'a ekler, türetilmiş kimliği `[kimlik]Etiket=` önekiyle **aynı değerle** sabitler (geçmiş,
+  outbox ve incident kayıtları aynı kimlikte kalır). Yeni içerik yazılmadan önce dedektör ayrıştırıcısıyla doğrulanır;
+  yedek oluşturulmaz, dosya izinleri korunur. `STORE_CREDENTIAL_CAMERAS`'taki kamera için store modu şarttır; kayıt
+  yoksa/bozuksa veya adreste hâlâ bilgi varsa dedektör kod 2 ile başlamaz (`.env`'e veya anonim bağlantıya düşülmez).
+  **Geri dönüş:** depodaki kayıt gösterilmez; temizlenmiş kamera yalnız depodan çalışır. Sorun olursa kayıt
+  `set-credential` ile düzeltilir; düz metne dönmek gerekirse operatör parolayı adrese elle yazar ve kimliği
+  `STORE_CREDENTIAL_CAMERAS`'tan çıkarır. Eski düz metin kopyalar (yedekler) otomatik silinmez: rotasyon önerilir.
 - `sync` hep-ya-da-hiç çalışır: bir etkin kamerada kimlik bilgisi eksik/geçersizse veya aynı fiziksel kaynak iki
   kimlikle tanımlıysa dosya **yazılmaz** ve dashboard'da "Uygulanamadı" + neden görünür. Dosya eksik/bozuksa dedektör
   kod 2 ile başlamaz (supervisor yeniden başlatma döngüsüne girmez; eski kaynaklara sessizce dönülmez).

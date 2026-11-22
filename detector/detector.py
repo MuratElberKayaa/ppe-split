@@ -103,13 +103,7 @@ def parse_sources():
     raw = sys.argv[1:]
     cfg = None if raw else camconfig.config_path()
     if not raw:
-        raw = [x.strip() for x in os.getenv("VIDEO_SOURCES", "").split(",") if x.strip()]
-        numbered = []
-        for k, v in os.environ.items():              # YOUTUBE_1, YOUTUBE_2, ... / SOURCE_1, ...
-            m = re.match(r"^(?:YOUTUBE|SOURCE)_(\d+)$", k)
-            if m and v.strip():
-                numbered.append((int(m.group(1)), v.strip()))
-        raw += [v for _, v in sorted(numbered)]
+        raw = camconfig.env_source_items(os.environ)   # VIDEO_SOURCES + YOUTUBE_n/SOURCE_n (geçiş aracıyla AYNI)
     if not raw:
         f = Path(__file__).with_name("sources.txt")
         if f.exists():
@@ -133,6 +127,14 @@ def parse_sources():
     if not raw and cfg is None:
         raw = [os.getenv("VIDEO_SOURCE", "videos/video.mp4")]
     entries, warnings = protocol.camera_entries(raw + managed, os.getenv("CAMERA_ID_MODE", "index").strip().lower())
+    if not sys.argv[1:]:
+        # FAZ 06-D.1: STORE_CREDENTIAL_CAMERAS'taki (VIDEO_SOURCES/SOURCE_n) kameraların kaydı açılışta doğrulanır (yoksa
+        # ConfigError -> kod 2); adresleri kimlik bilgisizdir, kamera süreci kendi kaydını worker_source ile okur.
+        camconfig.add_store_cameras(camconfig.legacy_store_cameras(entries))
+    embedded = sum(1 for _c, _n, src in entries if camconfig.embedded_secret(src))
+    if embedded and camconfig.credential_source() == "store":
+        print(f"UYARI: {embedded} kaynak adresinde hâlâ gömülü kimlik bilgisi var (bu kaynaklar güvenli depoyu "
+              "kullanmıyor). Taşımak için: python camconfig.py migrate-credentials", flush=True)
     camconfig.publish_versions(versions)          # kamera süreçleri kare meta'sına config_version ekler
     camconfig.scrub_env_credentials()             # FAZ 06-D: kamera süreçleri düz metin parolayı ortamda devralmaz
     for w in warnings:

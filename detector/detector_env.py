@@ -18,19 +18,33 @@ def env_file() -> Path | None:
     return None if v.lower() == DISABLED else Path(v)
 
 
+def parse_line(line: str):
+    """Tek satır -> (anahtar, değer) veya None. read_env_file ile AYNI kural (FAZ 06-D.1 satır düzeyi temizlik bunu
+    kullanır; iki ayrı ayrıştırıcı olmaz)."""
+    line = line.strip()
+    if not line or line.startswith("#") or "=" not in line:
+        return None
+    k, v = line.split("=", 1)
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        v = v[1:-1]
+    return k.strip(), v
+
+
+def parse_env_text(text: str) -> dict:
+    out = {}
+    for line in text.splitlines():
+        kv = parse_line(line)
+        if kv is not None:
+            out[kv[0]] = kv[1]
+    return out
+
+
 def read_env_file(path: Path | None = None) -> dict:
     path = path or env_file()
-    out = {}
     if path is not None and path.exists():
-        for line in path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line and not line.startswith("#") and "=" in line:
-                k, v = line.split("=", 1)
-                v = v.strip()
-                if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
-                    v = v[1:-1]
-                out[k.strip()] = v
-    return out
+        return parse_env_text(path.read_text(encoding="utf-8"))
+    return {}
 
 
 def env_token() -> str:

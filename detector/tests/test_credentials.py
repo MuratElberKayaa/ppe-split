@@ -251,7 +251,8 @@ def test_migrate_dry_run_reports_without_secrets_and_writes_nothing(tmp_path):
     assert credops.migrate(p, io=r.io(), store=s) == 1                       # hatalı kayıt var -> 1
     t = r.text
     assert "Bulunan CAMERA_CRED_* kaydı: 3" in t and "taşınacak: 1" in t and "çakışma (depoda farklı): 1" in t
-    assert "hatalı: 1" in t and "[bozuk] invalid (format)" in t and "gömülü kimlik bilgisi: eski" in t
+    assert "hatalı: 1" in t and "[bozuk] invalid (format)" in t
+    assert "adrese gömülü kimlik bilgisi: 1" in t and "#1 [eski] (açık kimlik)" in t and "HAZIR: depoya yazılacak" in t
     assert "KURU ÇALIŞTIRMA" in t and p.read_bytes() == before and s.puts == 1
     assert_no_secret(t)
     assert "gomulu" not in t and "depo-parola" not in t
