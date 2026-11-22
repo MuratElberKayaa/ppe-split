@@ -109,6 +109,18 @@ def run_ui_live(image: str, test_env: dict, shots: str) -> int:
         os.unlink(pwf)
 
 
+def run_ui_health(image: str, test_env: dict, shots: str) -> int:
+    """FAZ 06-A kamera sağlığı ekranı: tests/ui/serve_health_fixture.py (127.0.0.1:18021, test kontrolü :18022) +
+    node + Edge ile ui_check_health.mjs. Sahte supervisor dışa aktarımı fixture container'ının /tmp'sindedir."""
+    env = {**test_env, "UI_PASSWORD": secrets.token_urlsafe(18) + "-Aa1"}
+    if not _start_fixture(image, env, "tests.ui.serve_health_fixture", {18021: 8021, 18022: 8022},
+                          "http://127.0.0.1:18021/healthz"):
+        return 3
+    return subprocess.run(["node", str(ROOT / "dashboard" / "tests" / "ui" / "ui_check_health.mjs"), shots],
+                          env={**os.environ, "UI_PASSWORD": env["UI_PASSWORD"], "UI_BASE": "http://127.0.0.1:18021",
+                               "UI_CTRL": "http://127.0.0.1:18022"}).returncode
+
+
 def main(argv) -> int:
     pw = secrets.token_urlsafe(24)
     secrets_prod = production_secrets()
@@ -139,6 +151,8 @@ def main(argv) -> int:
             return run_ui(image, test_env, argv[1] if len(argv) > 1 else "ui-shots")
         if argv[:1] == ["--ui-live"]:
             return run_ui_live(image, test_env, argv[1] if len(argv) > 1 else "ui-shots-10a7")
+        if argv[:1] == ["--ui-health"]:
+            return run_ui_health(image, test_env, argv[1] if len(argv) > 1 else "ui-shots-health")
         pytest_args = argv or ["-q", "-p", "no:cacheprovider"]
         # kod salt okunur; pytest önbelleği kapalı, bytecode yazılmaz. internal ağ: dışarı erişim yok
         cmd = ["docker", "run", "--rm", "--label", OWNED_LABEL, "--network", NET, "-w", "/app",

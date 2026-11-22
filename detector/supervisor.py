@@ -25,11 +25,19 @@ Ne yapar:
   - Durum: <run>/supervisor.status.json, olay geçmişi: <run>/supervisor.events.jsonl, dedektör çıktısı:
     <run>/detector.log. Hiçbirine ortam değişkeni, argüman, kamera adresi veya token yazılmaz. Supervisor detector/.env
     dosyasını OKUMAZ (dedektör kendi sürecinde okur; eski davranış).
+  - FAZ 06-A dashboard sağlık dışa aktarımı: <export_dir>/supervisor.health.json (varsayılan <run>/export; şema
+    'ppe.supervisor-health/1', bkz. health_export). Durumla aynı anda yazılır; yalnız beyaz listedeki etiketler,
+    sabit sözlük kodları, sayılar ve YAŞLAR (sn) — PID, dosya yolu, olay geçmişi, kaynak adresi, token YOK. Dashboard
+    bu klasörü salt okunur bağlar (docker-compose.observability.yml). Örnek kimliği (instance_id) her supervisor
+    başlangıcında rastgele, seq her yazımda +1: dashboard tazeliği seq'in ilerlediğini KENDİ saatiyle gözleyerek ölçer.
+    Dışa aktarım hatası gözetimi asla etkilemez (sayılır, yutulur); supervisor ağ/token kullanmaz.
 
 Üretimde otomatik başlatma (Görev Zamanlayıcı / Windows hizmeti) bu fazda KURULMAZ; bkz.
 docs/productization/PHASE_05_SUPERVISOR_REPORT.md §10."""
 import argparse
+import calendar
 import json
+import re
 import os
 import secrets
 import signal
@@ -55,6 +63,7 @@ class Config:
     entry: Path | None = None            # varsayılan: <detector_dir>/detector.py
     args: list = field(default_factory=list)
     run_dir: Path | None = None          # varsayılan: <detector_dir>/run (Git dışı)
+    export_dir: Path | None = None       # FAZ 06-A: varsayılan <run_dir>/export (dashboard'a salt okunur bağlanır)
     # ---- ayarlanabilir eşikler (CLI --adı-tireli veya ortam SUPERVISOR_<ADI>) ----
     poll_sec: float = 1.0
     status_every_sec: float = 2.0
@@ -82,6 +91,7 @@ class Config:
     log_max_bytes: int = 20 * MiB
     log_keep: int = 3
     history_max: int = 50
+    export_health: bool = True           # FAZ 06-A: dashboard sağlık dışa aktarımı (0 = kapalı)
 
     def resolve(self) -> "Config":
         self.detector_dir = Path(self.detector_dir).resolve()
@@ -91,10 +101,12 @@ class Config:
         self.python = Path(self.python)
         self.entry = Path(self.entry) if self.entry else self.detector_dir / "detector.py"
         self.run_dir = Path(self.run_dir) if self.run_dir else self.detector_dir / "run"
+        self.export_dir = Path(self.export_dir) if self.export_dir else self.run_dir / "export"
         return self
 
 
-TUNABLE = [f for f in fields(Config) if f.name not in ("detector_dir", "python", "entry", "args", "run_dir")]
+TUNABLE = [f for f in fields(Config)
+           if f.name not in ("detector_dir", "python", "entry", "args", "run_dir", "export_dir")]
 
 
 def _parse_bool(v) -> bool:
@@ -394,6 +406,144 @@ class HealthMonitor:
                 "warnings": warnings}
 
 
+# ---------------------------------------------------------------- FAZ 06-A: dashboard sağlık dışa aktarımı
+EXPORT_SCHEMA = "ppe.supervisor-health/1"
+EXPORT_FILE = "supervisor.health.json"
+EXPORT_MAX_CAMERAS = 256
+SUPERVISOR_STATES = ("starting", "running", "backoff", "circuit_open", "waiting_memory", "restarting", "fatal",
+                     "stopping", "stopped", "completed")
+_CODE_RE = re.compile(r"^[A-Za-z0-9_:,.\-]{1,80}$")       # sabit sözlük kodu (serbest metin değil)
+_CAM_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")            # protocol.CAMERA_ID_RE / dashboard ile aynı
+
+
+def _code(v):
+    return v if isinstance(v, str) and _CODE_RE.match(v) else None
+
+
+def _num(v, nd: int = 1):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or abs(v) > 1e12:
+        return None
+    return round(float(v), nd)
+
+
+def _int(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 10**12 else None
+
+
+def _codes(v) -> list:
+    return [x for x in v if _code(x)][:16] if isinstance(v, list) else []
+
+
+def _age_of(iso, now_wall: float):
+    """runstate._iso zamanını AYNI host saatine göre yaşa çevirir (dashboard ile saat farkı yaşı etkilemez)."""
+    if not isinstance(iso, str):
+        return None
+    try:
+        ts = calendar.timegm(time.strptime(iso, "%Y-%m-%dT%H:%M:%SZ"))
+    except ValueError:
+        return None
+    return round(max(0.0, now_wall - ts), 1)
+
+
+def _exit_out(e, now_wall: float):
+    if not isinstance(e, dict):
+        return None
+    return {"class": _code(e.get("class")), "reason": _code(e.get("reason")), "age_sec": _age_of(e.get("at"), now_wall),
+            "forced": bool(e.get("forced"))}
+
+
+def _process_label(sup_state: str, detector_running: bool) -> str:
+    """Dedektör çalışmıyorken (veya henüz kamera değerlendirmesi yokken) son oturumun kameralarının etiketi."""
+    if detector_running or sup_state == "starting":
+        return STARTING
+    if sup_state in ("backoff", "circuit_open", "waiting_memory", "restarting"):
+        return RESTARTING
+    if sup_state == "fatal":
+        return FATAL
+    if sup_state in ("stopping", "stopped", "completed"):
+        return STOPPED
+    return UNKNOWN
+
+
+def health_export(st: dict, *, instance_id: str, seq: int, session, known_cameras=(), camera_restart_age=None,
+                  uptime_sec=None, interval_sec: float = 2.0, now_wall: float | None = None) -> dict:
+    """supervisor.status() -> dashboard sözleşmesi 'ppe.supervisor-health/1' (BEYAZ LİSTE). Zamanlar yaş (sn) olarak
+    verilir; generated_at yalnız bilgi amaçlıdır (dashboard tazeliği kendi saatiyle ölçer). PID, dosya yolu, olay
+    geçmişi, uygulama ayrıntı listeleri ve kaynak bilgisi bilinçli olarak YOKTUR."""
+    now_wall = time.time() if now_wall is None else now_wall
+    sup, det, app = st.get("supervisor") or {}, st.get("detector") or {}, st.get("application") or {}
+    h = st.get("health") or {}
+    pol = sup.get("policy") or {}
+    running = det.get("state") == "running"
+    sup_state = sup.get("state") if sup.get("state") in SUPERVISOR_STATES else "unknown"
+    restart_age = camera_restart_age or {}
+    cams: dict = {}
+    for cid, c in (st.get("cameras") or {}).items():
+        if len(cams) >= EXPORT_MAX_CAMERAS or not isinstance(cid, str) or not _CAM_RE.match(cid):
+            continue
+        rc, d = c.get("recovery") or {}, c.get("delivery") or {}
+        cams[cid] = {
+            "health": c.get("health") if c.get("health") in HEALTH_LABELS else UNKNOWN,
+            "state": _code(c.get("state")), "reason": _code(c.get("reason")),
+            "severity": c.get("severity") if c.get("severity") in (OK, INFO, DEGRADED, CRITICAL) else None,
+            "flags": _codes(c.get("flags")),
+            "heartbeat_age_sec": _num(c.get("last_heartbeat_age_sec")),
+            "last_frame_age_sec": _num(c.get("last_frame_age_sec")),
+            "reconnects": _int(c.get("reconnects")),
+            "restarts": _int(rc.get("restarts")),
+            "last_restart_age_sec": _num(restart_age.get(cid)),
+            "last_exit": _exit_out(rc.get("last_exit"), now_wall),
+            "breaker": _code((rc.get("breaker") or {}).get("state")),
+            "next_start_in_sec": _num(rc.get("next_start_in_sec")),
+            "memory_blocked": bool(rc.get("memory_blocked")),
+            "delivery": {"state": _code(d.get("state")), "pending": _int(d.get("pending")),
+                         "oldest_pending_age_sec": _num(d.get("oldest_pending_age_sec")),
+                         "dead_letters": _int(d.get("dead_letters")), "quarantine": _int(d.get("quarantine")),
+                         "warnings": _codes(d.get("warnings"))}}
+    if not cams:
+        # Dedektör yok / henüz değerlendirme yok: son oturumun kameraları süreç durumundan türetilir. Böylece
+        # "yeniden başlatma bekleniyor" veya "denemeler tükendi" dashboard'da kamera bazında da görünür. Kamera
+        # verisi (kare yaşı, kalp atışı) TAŞINMAZ: eski oturumun değerleri yeni duruma karışmaz.
+        label = _process_label(sup_state, running)
+        for cid in list(known_cameras)[:EXPORT_MAX_CAMERAS]:
+            if isinstance(cid, str) and _CAM_RE.match(cid):
+                cams[cid] = {"health": label, "state": "starting" if label == STARTING else "detector_not_running",
+                             "reason": None if label == STARTING else _code(sup.get("reason")) or sup_state,
+                             "severity": INFO if label in (STARTING, STOPPED) else CRITICAL if label == FATAL
+                             else DEGRADED, "flags": [], "heartbeat_age_sec": None, "last_frame_age_sec": None,
+                             "reconnects": None, "restarts": None,
+                             "last_restart_age_sec": _num(restart_age.get(cid)), "last_exit": None, "breaker": None,
+                             "next_start_in_sec": _num(sup.get("next_start_in_sec")), "memory_blocked":
+                             sup_state == "waiting_memory", "delivery": None}
+    mg, lc, ml = h.get("memory_gate"), st.get("last_critical"), app.get("main_loop") or {}
+    return {
+        "schema": EXPORT_SCHEMA, "instance_id": instance_id, "seq": seq, "generated_at": runstate._iso(now_wall),
+        "interval_sec": _num(interval_sec, 2),
+        "supervisor": {
+            "state": sup_state, "reason": _code(sup.get("reason")),
+            "health": h.get("overall") if h.get("overall") in HEALTH_LABELS else UNKNOWN,
+            "health_reason": _code(h.get("reason")), "uptime_sec": _num(uptime_sec),
+            "breaker": {"state": "open" if sup_state == "circuit_open" else "half_open" if pol.get("half_open")
+                        else "closed", "trips": _int(pol.get("trips")),
+                        "consecutive_failures": _int(pol.get("consecutive_failures"))},
+            "next_start_in_sec": _num(sup.get("next_start_in_sec")),
+            "memory_gate": ({"blocked": bool(mg.get("blocked")), "available_mb": _int(mg.get("available_mb")),
+                             "required_mb": _int(mg.get("required_mb"))} if isinstance(mg, dict) else None),
+            "last_critical": ({"reason": _code(lc.get("reason")), "age_sec": _age_of(lc.get("at"), now_wall)}
+                              if isinstance(lc, dict) else None),
+            "camera_restart": bool(h.get("camera_restart"))},
+        "detector": {
+            "session_id": session if isinstance(session, str) and re.fullmatch(r"[0-9a-f]{8,64}", session) else None,
+            "state": det.get("state") if det.get("state") in ("running", "not_running", "stopped") else "unknown",
+            "uptime_sec": _num(det.get("uptime_sec")), "starts": _int(det.get("starts")),
+            "restarts": _int(det.get("restarts")),
+            "last_restart_age_sec": _age_of(det.get("last_restart_at"), now_wall),
+            "last_exit": _exit_out(det.get("last_exit"), now_wall),
+            "main_loop": {"state": _code(ml.get("state")), "heartbeat_age_sec": _num(ml.get("last_progress_age_sec"))}},
+        "cameras": cams,
+    }
+
+
 # ---------------------------------------------------------------- supervisor
 class Supervisor:
     def __init__(self, cfg: Config, *, mem_probe=procutil.available_memory_bytes, out=None, rng=None):
@@ -423,6 +573,13 @@ class Supervisor:
                      "available_mb": None}
         self._res_at = -1e9
         self.started_at = runstate._iso(time.time())
+        # FAZ 06-A dışa aktarım: örnek kimliği her başlatmada yeni; seq yalnız artar (dashboard tekrar/eski dosya reddi)
+        self.instance_id = secrets.token_hex(8)
+        self._started_mono = time.monotonic()
+        self.export_path = self.cfg.export_dir / EXPORT_FILE if self.cfg.export_health else None
+        self.export_seq = 0
+        self.export_stats = {"written": 0, "failed": 0}
+        self.known_cameras: list = []
 
     # ------------------------------------------------ dış arayüz
     def request_stop(self) -> None:
@@ -439,6 +596,7 @@ class Supervisor:
             return runstate.EXIT_CONFLICT
         try:
             self._install_signals()
+            self._prepare_export(inherits_acl=created)
             for k in ("stop", "det_stop"):              # önceki oturumdan kalan durdurma isteği yeni oturumu durdurmasın
                 _unlink(self.paths[k])
             _rotate(self.paths["events"], self.cfg.log_max_bytes, self.cfg.log_keep)
@@ -711,14 +869,64 @@ class Supervisor:
             "cameras": cams_ev,
             "resources": self._resources(),
             "last_critical": self.last_critical,
+            "export": {"enabled": self.export_path is not None, "seq": self.export_seq, **self.export_stats},
             "history": list(self.history),
         }
 
     def _write_status(self) -> None:
         try:
-            runstate.write_json_atomic(self.paths["status"], self.status())
+            s = self.status()
+            runstate.write_json_atomic(self.paths["status"], s)
         except Exception:                                # noqa: BLE001 — durum yazımı gözetimi durdurmasın
-            pass
+            return
+        self._export(s)
+
+    # ------------------------------------------------ FAZ 06-A dışa aktarım
+    def _prepare_export(self, inherits_acl: bool) -> None:
+        """Dışa aktarım klasörü yalnız kullanıcıya (+SYSTEM, Administrators) açık olmalı. Yeni oluşturulursa kısıtlanır;
+        varsayılan konum yeni oluşturulmuş run klasörünün içindeyse izinleri ondan devralır (ek icacls yok). Klasör
+        ZATEN VARSA ama boşsa veya yalnız bu dosyayı içeriyorsa da kısıtlanır: Docker Desktop (Windows) bind mount
+        kaynağını compose'taki create_host_path: false'a rağmen boş ve devralınmış izinlerle oluşturabiliyor (ölçüldü).
+        Başka dosyalar içeren mevcut bir klasörün izinlerine dokunulmaz. Hata engelleyici değil."""
+        if self.export_path is None:
+            return
+        d = self.export_path.parent
+        try:
+            created = not d.exists()
+            d.mkdir(parents=True, exist_ok=True)
+            ours = {EXPORT_FILE, EXPORT_FILE + ".tmp"}
+            pre_made = not created and all(p.name in ours for p in d.iterdir())
+            if (created and not (inherits_acl and d.parent == self.cfg.run_dir)) or pre_made:
+                procutil.restrict_dir(d)
+        except OSError as exc:
+            self._event("export_unavailable", error=type(exc).__name__)
+
+    def _camera_restart_ages(self) -> dict:
+        """Kamera başına son (yeniden) başlatmadan beri geçen süre — yalnız gerçekten yeniden başlatma olduysa
+        (kamera bazlı kurtarma veya tüm dedektörün yeniden başlatılması). Supervisor'ın monotonic saatiyle."""
+        hm = self.health
+        if hm is None:
+            return {}
+        now = time.monotonic()
+        return {cid: round(now - c["since"], 1) for cid, c in hm.cams.items()
+                if c.get("incarnations", 0) > 1 or self.restarts > 0}
+
+    def _export(self, s: dict) -> None:
+        if self.export_path is None:
+            return
+        ok = False
+        try:
+            if s.get("cameras"):
+                self.known_cameras = list(s["cameras"])[:EXPORT_MAX_CAMERAS]
+            self.export_seq += 1
+            doc = health_export(s, instance_id=self.instance_id, seq=self.export_seq, session=self.session,
+                                known_cameras=self.known_cameras, camera_restart_age=self._camera_restart_ages(),
+                                uptime_sec=time.monotonic() - self._started_mono,
+                                interval_sec=self.cfg.status_every_sec)
+            ok = runstate.write_json_atomic(self.export_path, doc)
+        except Exception:                                # noqa: BLE001 — dışa aktarım gözetimi asla durdurmaz
+            ok = False
+        self.export_stats["written" if ok else "failed"] += 1
 
     def _install_signals(self) -> None:
         if threading.current_thread() is not threading.main_thread():
@@ -813,6 +1021,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="python supervisor.py", description="PPE dedektör süreç gözetimi (FAZ 05)")
     ap.add_argument("--run-dir", default=os.getenv("SUPERVISOR_RUN_DIR"),
                     help="durum/log klasörü (varsayılan detector/run)")
+    ap.add_argument("--export-dir", default=os.getenv("SUPERVISOR_EXPORT_DIR"),
+                    help="dashboard sağlık dışa aktarım klasörü (varsayılan <run-dir>/export; FAZ 06-A)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="dedektörü gözetim altında çalıştır (ön planda)")
     r.add_argument("--python", default=os.getenv("SUPERVISOR_PYTHON"), help="dedektör venv yorumlayıcısı")
@@ -859,7 +1069,7 @@ def main(argv=None) -> int:
         print(f"HATA: supervisor {a.timeout:.0f} sn içinde durmadı.")
         return 1
 
-    cfg = config_from_env(Config(run_dir=a.run_dir, python=a.python, entry=a.entry))
+    cfg = config_from_env(Config(run_dir=a.run_dir, python=a.python, entry=a.entry, export_dir=a.export_dir))
     for f in TUNABLE:
         v = getattr(a, f.name)
         if v is not None:

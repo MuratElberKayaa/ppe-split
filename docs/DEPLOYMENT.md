@@ -91,6 +91,28 @@ cd detector
 - Ayrıntı ve üretime alma koşulları: `docs/productization/PHASE_05_SUPERVISOR_REPORT.md`,
   `docs/productization/PHASE_05B_SUPERVISOR_HARDENING_REPORT.md`.
 
+## Kamera sağlığı ekranı (FAZ 06-A)
+
+Dashboard'daki **Kamera Sağlığı** sekmesi (tüm roller; yalnız yetkili kameralar) her kamerayı Sağlıklı / Analiz sorunlu /
+Bağlantı yok / Yeniden başlatılıyor / Müdahale gerekli / Bilgi alınamıyor olarak gösterir. Ek kurulum olmadan dedektörün
+mevcut kare verisiyle çalışır ("Süreç gözetimi bağlı değil"). Supervisor'ın yeniden başlatma, devre kesici ve
+"denemeler tükendi" bilgisinin de görünmesi için (isteğe bağlı, varsayılan KAPALI):
+
+```powershell
+cd detector; .venv\Scripts\python supervisor.py run    # en az bir kez: detector\run\export klasörünü oluşturur
+cd ..; docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d
+```
+
+- Supervisor her durum yazımında `detector/run/export/supervisor.health.json` dosyasını yeniler (PID, dosya yolu, kamera
+  adresi, token içermez). Dashboard yalnız bu klasörü **salt okunur** bağlar; supervisor ağ/token kullanmaz ve dashboard
+  kapalıyken etkilenmez. Farklı klasör: `supervisor.py run --export-dir <klasör>` + `.env`'de
+  `PPE_SUPERVISOR_EXPORT_DIR=<aynı klasör>`. Dışa aktarımı kapatmak: `supervisor.py run --export-health 0`.
+- Supervisor 15 sn (`SUPERVISOR_HEALTH_STALE_SEC`) yazmazsa (durdu, çöktü, dondu) eski "sağlıklı" bilgisi KULLANILMAZ;
+  ekran "Bilgi alınamıyor" gösterir. Bilgisayar ile Docker saati arasında 300 sn'den fazla fark varsa veri reddedilir
+  (`SUPERVISOR_HEALTH_MAX_SKEW_SEC`). Yalnız aynı bilgisayardaki supervisor için geçerlidir (ağ üzerinden aktarım yok).
+- Geri almak: `-f docker-compose.observability.yml` olmadan `up -d`. Ayrıntı:
+  `docs/productization/PHASE_06A_CAMERA_OBSERVABILITY_REPORT.md`.
+
 ## Kamera kimliği
 
 ```

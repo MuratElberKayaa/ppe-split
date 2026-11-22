@@ -225,6 +225,36 @@
   .review ol.rv-hist { margin: 4px 0 0; padding-left: 22px; font-size: 13.5px; }
   .review ol.rv-hist li { margin-bottom: 6px; overflow-wrap: anywhere; }
   .review ol.rv-hist .why { white-space: pre-wrap; }
+
+  /* ---------- kamera sağlığı (FAZ 06-A): durum = simge + metin + renk (yalnız renge dayanmaz). Dolgu renkleri beyaz
+     metinle iki temada da >= 4.5:1 kontrastlıdır. "Bilgi alınamıyor" hiçbir zaman yeşil/dolu gösterilmez. ---------- */
+  :root { --hs-ok: #166534; --hs-warn: #8a5a00; --hs-disc: #9a3412; --hs-restart: #1e4fa3; --hs-fatal: #b91c1c; }
+  .hs { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; font-size: 12.5px; font-weight: 700;
+        color: #fff; white-space: nowrap; border: 2px solid transparent; }
+  .hs i { font-style: normal; font-size: 13px; line-height: 1; }
+  .hs.HEALTHY { background: var(--hs-ok); } .hs.DEGRADED { background: var(--hs-warn); }
+  .hs.DISCONNECTED { background: var(--hs-disc); } .hs.RESTARTING { background: var(--hs-restart); }
+  .hs.FATAL { background: var(--hs-fatal); }
+  .hs.UNKNOWN { background: transparent; color: var(--ink-soft); border: 2px dashed var(--ink-soft); }
+  .hl-sup { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 10px 14px; font-size: 13.5px;
+            border-bottom: 1px solid var(--line); }
+  .hl-sup .why { flex: 1 1 100%; margin: 0; }
+  .hl-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr)); gap: 1px;
+             background: var(--line); border-top: 1px solid var(--line); }
+  .hl-card { background: var(--panel); padding: 10px 14px; border-left: 6px solid var(--ink-soft); min-width: 0; }
+  .hl-card.HEALTHY { border-left-color: var(--hs-ok); } .hl-card.DEGRADED { border-left-color: var(--hs-warn); }
+  .hl-card.DISCONNECTED { border-left-color: var(--hs-disc); } .hl-card.RESTARTING { border-left-color: var(--hs-restart); }
+  .hl-card.FATAL { border-left-color: var(--hs-fatal); } .hl-card.UNKNOWN { border-left-style: dashed; }
+  .hl-top { display: flex; align-items: center; justify-content: space-between; gap: 6px 10px; flex-wrap: wrap; }
+  .hl-name { font-weight: 700; font-size: 14.5px; min-width: 0; overflow-wrap: anywhere; }
+  .hl-why { font-size: 13.5px; margin: 6px 0 8px; overflow-wrap: anywhere; }
+  details.hl-tech { margin-top: 8px; font-size: 12.5px; }
+  details.hl-tech summary { cursor: pointer; color: var(--ink-soft); }
+  details.hl-tech dl.kv { font-size: 12.5px; margin: 6px 0 0; }
+  #hlCounts { margin-top: 0; border: 0; }
+  #hlCounts .hc-FATAL b { color: var(--hs-fatal); } #hlCounts .hc-DISCONNECTED b { color: var(--hs-disc); }
+  #hlCounts .hc-DEGRADED b { color: var(--warn); } #hlCounts .hc-HEALTHY b { color: var(--ok); }
+  @media (prefers-color-scheme: dark) { #hlCounts .hc-FATAL b, #hlCounts .hc-DISCONNECTED b { color: var(--bad); } }
 </style>
 </head>
 <body>
@@ -251,6 +281,7 @@
 
 <nav class="tabs" id="appTabs" role="tablist" aria-label="Ekranlar" hidden>
   <button role="tab" id="tab-live" data-view="live" aria-controls="view-live" aria-selected="true">Canlı İzleme</button>
+  <button role="tab" id="tab-health" data-view="health" aria-controls="view-health" aria-selected="false">Kamera Sağlığı</button>
   <button role="tab" id="tab-history" data-view="history" aria-controls="view-history" aria-selected="false">İhlal Geçmişi</button>
   <button role="tab" id="tab-stats" data-view="stats" aria-controls="view-stats" aria-selected="false">İstatistikler</button>
   <button role="tab" id="tab-runs" data-view="runs" aria-controls="view-runs" aria-selected="false">Kamera / Run Raporları</button>
@@ -299,6 +330,20 @@
     </div>
   </aside>
 </main>
+
+<div class="page" id="view-health" role="tabpanel" aria-labelledby="tab-health" hidden>
+  <div class="box">
+    <div class="head"><h2>Kamera sağlığı</h2><button type="button" id="hlRefresh">Şimdi yenile</button></div>
+    <div class="hl-sup" id="hlSup" aria-live="polite"></div>
+    <div class="tally wrap" id="hlCounts"></div>
+    <div class="hl-list" id="hlList"></div>
+    <p class="note" style="padding-top:10px">Kamera sağlığı yalnız bağlantı, görüntü işleme ve dedektör süreci durumuna
+      göre değerlendirilir; ihlal (olay) üretilmemesi arıza anlamına gelmez. "Bağlantı yok" kameraya/ağa ulaşılamadığını,
+      "Analiz sorunlu" kameranın bağlı olduğunu ancak görüntünün işlenemediğini veya kayıtların gecikmeli iletildiğini
+      belirtir. Gri, kesik çizgili "Bilgi alınamıyor" durumu sağlıklı sayılmaz. Zamanlar bu bilgisayarın saatine göredir.</p>
+    <div class="status-line" id="hlStatus" aria-live="polite"></div>
+  </div>
+</div>
 
 <div class="page" id="view-history" role="tabpanel" aria-labelledby="tab-history" hidden>
   <div class="box">
@@ -1294,8 +1339,157 @@ async function showRun(id) {
   } catch (e) { if (current()) openDetail("Run raporu", el("p", { class: "status-line err", text: e.message })); }
 }
 
+/* --- Kamera sağlığı (FAZ 06-A) ---
+   /api/health/cameras: sunucu kapsam ve rol süzmesini yapar; teknik ayrıntı yalnız admin yanıtında gelir. Yaşlar
+   (sn) sunucunun gözlem saatine göredir; burada yalnız yanıtın alınmasından bu yana geçen süre eklenir (tarayıcı saati
+   farklı olsa da "x sn önce" doğru kalır). Yoklama yalnız bu ekran açık ve sekme görünürken, 10 sn'de bir. */
+const HS_ORDER = ["FATAL", "DISCONNECTED", "DEGRADED", "RESTARTING", "UNKNOWN", "HEALTHY"];
+const HS_TR = { HEALTHY: "Sağlıklı", DEGRADED: "Analiz sorunlu", DISCONNECTED: "Bağlantı yok",
+                RESTARTING: "Yeniden başlatılıyor", FATAL: "Müdahale gerekli", UNKNOWN: "Bilgi alınamıyor" };
+const HS_ICON = { HEALTHY: "✓", DEGRADED: "!", DISCONNECTED: "⊘", RESTARTING: "↻", FATAL: "✕", UNKNOWN: "?" };
+const HS_SPECIAL = { "RESTARTING:starting": "Başlatılıyor", "UNKNOWN:stopped": "Durduruldu",
+                     "UNKNOWN:analysis_ended": "Analiz bitti", "UNKNOWN:not_configured": "Bağlı değil",
+                     "FATAL:restart_limit_reached": "Denemeler tükendi" };
+const HR_TR = {
+  camera_unreachable: "Kameraya bağlanılamıyor; dedektör yeniden bağlanmayı deniyor. Kamera, kablo veya ağ kontrol edilmeli.",
+  no_signal: "Kamera bağlı ancak görüntü sinyali yok (siyah veya tek renk kare).",
+  frozen: "Kamera bağlı ancak görüntü donmuş görünüyor.",
+  stalled: "Kamera bağlı görünüyor ancak yeni kare gelmiyor.",
+  lagging: "Görüntü analizi gerçek zamanın gerisinde kalıyor.",
+  analysis_hung: "Görüntü analizi yanıt vermiyor; otomatik kurtarma devrede.",
+  delivery: "Analiz çalışıyor ancak ihlal kayıtları panele gecikmeli iletiliyor (kayıtlar dedektörde korunuyor).",
+  dashboard_not_receiving: "Analiz çalışıyor ancak bu panele görüntü ve veri ulaşmıyor.",
+  supervisor_unavailable: "Kameradan veri geliyor ancak dedektör süreç gözetimi (otomatik kurtarma) bilgisi alınamıyor.",
+  worker_crash: "Bu kameranın analiz süreci beklenmedik biçimde kapandı; yalnız bu kamera otomatik yeniden başlatılacak.",
+  restart_backoff: "Dedektör kapandı; kısa bir beklemenin ardından otomatik olarak yeniden başlatılacak.",
+  restart_suppressed: "Kısa sürede çok sık çöktüğü için otomatik yeniden başlatma geçici olarak durduruldu (devre kesici).",
+  insufficient_memory: "Bilgisayarda yeterli boş bellek olmadığı için başlatma bekletiliyor.",
+  restart_limit_reached: "Otomatik yeniden başlatma denemeleri tükendi. Teknik destek müdahalesi gerekli.",
+  configuration: "Dedektör yapılandırması geçersiz; otomatik olarak başlatılmayacak. Teknik destek gerekli.",
+  start_failed: "Dedektör başlatılamadı. Teknik destek gerekli.",
+  model_unavailable: "Tespit modeli yüklenemedi. Teknik destek gerekli.",
+  outbox_unavailable: "Olay kuyruğu açılamadı; kayıt kaybını önlemek için analiz başlatılmadı. Teknik destek gerekli.",
+  instance_conflict: "Bu kamera başka bir dedektör tarafından işleniyor; ikinci kez işlenmesi engellendi.",
+  camera_lock_unavailable: "Kamera kilidi oluşturulamadı; güvenlik için analiz başlatılmadı. Teknik destek gerekli.",
+  starting: "Dedektör veya kamera başlatılıyor (model yükleniyor).",
+  stopped: "Analiz durduruldu (kullanıcı isteği veya bakım).",
+  analysis_ended: "Analiz sona erdi (kaynak bitti veya dedektör kapandı).",
+  no_recent_data: "Bu kameradan bir süredir veri alınmıyor; dedektör kapalı veya panele ulaşamıyor olabilir.",
+  no_data: "Panel açıldığından beri bu kameradan veri alınmadı.",
+  health_not_reported: "Dedektör bu kamera için sağlık bilgisi bildirmiyor.",
+  invalid_telemetry: "Süreç gözetimi verisi geçersiz olduğu için kullanılmıyor.",
+  clock_skew: "Dedektör bilgisayarı ile panel saatleri arasında büyük fark var; gözetim verisi güvenilir sayılmadı.",
+  not_configured: "Süreç gözetimi bu panele bağlanmamış; kamera durumları yalnız dedektörden gelen canlı verilere göre değerlendiriliyor.",
+  ui_outdated: "Sağlık bilgisi bir süredir güncellenemiyor; son bilinen durum gösterilmiyor.",
+  other: "Ayrıntı için yöneticinize başvurun." };
+// Süreç gözetimi şeridi için (kamera kartı metinlerinden farklı bağlam)
+const SUP_TR = {
+  supervisor_unavailable: "Dedektör süreç gözetiminden güncel bilgi alınamıyor (çalışmıyor veya durum yazmıyor); otomatik kurtarmanın çalıştığı doğrulanamıyor.",
+  stopped: "Dedektör süreç gözetimi durdurulmuş; analiz yapılmıyor.",
+  starting: "Dedektör başlatılıyor (model yükleniyor)." };
+const FRESH_TR = { fresh: "Güncel", stale: "Eski (güncellenmiyor)", missing: "Veri yok", invalid: "Geçersiz",
+                   disabled: "Yapılandırılmamış" };
+const HL = { timer: null, data: null, at: 0, okAt: 0, busy: false };
+const OUTDATED_MS = 25000;                  // iki yoklama kaçtıysa eski durum (özellikle "Sağlıklı") gösterilmez
+
+const agoNow = (sec, base) => sec == null ? null : sec + (Date.now() - base) / 1000;
+function fmtAgo(sec) {
+  if (sec == null) return "–";
+  const s = Math.max(0, Math.round(sec));
+  if (s < 60) return `${s} sn önce`;
+  if (s < 3600) return `${Math.floor(s / 60)} dk önce`;
+  if (s < 86400) return `${Math.floor(s / 3600)} sa önce`;
+  return `${Math.floor(s / 86400)} gün önce`;
+}
+function whenText(age, base) {
+  const a = agoNow(age, base);
+  if (a == null) return "–";
+  const t = new Date(Date.now() - a * 1000).toLocaleTimeString("tr-TR", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  return `${fmtAgo(a)} (${t})`;
+}
+const hsLabel = (state, reason) => HS_SPECIAL[`${state}:${reason}`] || HS_TR[state] || HS_TR.UNKNOWN;
+function hsBadge(state, reason) {
+  const cls = HS_TR[state] ? state : "UNKNOWN";
+  return el("span", { class: `hs ${cls}` }, el("i", { "aria-hidden": "true", text: HS_ICON[cls] }), hsLabel(cls, reason));
+}
+function techDetails(obj) {
+  const rows = Object.entries(obj || {}).filter(([, v]) => v != null)
+    .map(([k, v]) => [k, typeof v === "object" ? JSON.stringify(v) : String(v)]);
+  return el("details", { class: "hl-tech" }, el("summary", { text: "Teknik ayrıntı (yönetici)" }), kv(rows));
+}
+function healthCard(c) {
+  // "Yok" yalnız GÜNCEL süreç gözetimi verisiyle söylenebilir; aksi hâlde bilinmiyor.
+  const base = HL.at, sup = String(c.source || "").startsWith("supervisor") && c.freshness === "fresh";
+  let restart = sup ? (c.restarts ? `${c.restarts} kez` : "Yok") : "Bilinmiyor (süreç gözetimi verisi yok)";
+  if (c.last_restart_age_sec != null) restart = whenText(c.last_restart_age_sec, base) + (c.restarts ? ` · ${c.restarts} kez` : "");
+  const left = c.next_retry_in_sec == null ? null : Math.max(0, Math.round(c.next_retry_in_sec - (Date.now() - base) / 1000));
+  const rows = [
+    ["Son sinyal", whenText(c.signal_age_sec, base)],
+    ["Son başarılı görüntü işleme", whenText(c.last_frame_age_sec, base)],
+    ["Son yeniden başlatma", restart],
+    left != null && ["Sonraki deneme", `${left} sn içinde`],
+    c.breaker && c.breaker !== "closed" && ["Devre kesici", c.breaker === "open" ? "Açık (yeniden başlatma askıda)" : "Yarı açık (tek deneme)"],
+    ["Veri güncelliği", (FRESH_TR[c.freshness] || "–") + (c.data_age_sec != null ? ` · ${fmtAgo(agoNow(c.data_age_sec, base))}` : "")],
+    c.source === "inventory" && c.last_seen_at && ["Son kayıt", fmtDT(c.last_seen_at)],
+  ].filter(Boolean);
+  const why = HR_TR[c.reason] || (c.state === "HEALTHY" ? "Kamera bağlı; görüntüler işleniyor." : HR_TR.other);
+  return el("article", { class: `hl-card ${HS_TR[c.state] ? c.state : "UNKNOWN"}`, "data-camera": c.camera_id,
+                         "aria-label": `${c.name}: ${hsLabel(c.state, c.reason)}` },
+    el("div", { class: "hl-top" }, el("span", { class: "hl-name", text: c.name }), hsBadge(c.state, c.reason)),
+    c.name !== c.camera_id ? el("span", { class: "why", text: c.camera_id }) : null,
+    el("p", { class: "hl-why", text: why }),
+    el("dl", { class: "al-kv" }, rows.flatMap(([k, v]) => [el("dt", { text: k }), el("dd", { text: v })])),
+    TECH && c.technical ? techDetails({ kaynak: c.source, ...c.technical }) : null);
+}
+function renderHealth() {
+  const d = HL.data;
+  if (!d) { $("hlList").replaceChildren(el("div", { class: "empty", text: "Sağlık bilgisi henüz yüklenmedi." })); return; }
+  const outdated = Date.now() - HL.okAt > OUTDATED_MS;
+  // Güncellenemiyorsa son bilinen durum, tazelik ve ileriye dönük tahminler (sonraki deneme, devre) gösterilmez.
+  const old = { state: "UNKNOWN", reason: "ui_outdated", freshness: "stale", next_retry_in_sec: null, breaker: null };
+  const S = outdated ? { ...d.supervisor, ...old } : d.supervisor;
+  const cams = d.cameras.map(c => outdated ? { ...c, ...old } : c);
+  const supWhy = SUP_TR[S.reason] || HR_TR[S.reason] || (S.state === "HEALTHY" ? "Dedektör süreci çalışıyor; otomatik kurtarma devrede." : HR_TR.other);
+  const meta = [`Veri: ${FRESH_TR[S.freshness] || "–"}`];
+  if (d.supervisor.updated_age_sec != null) meta.push(`son güncelleme ${fmtAgo(agoNow(d.supervisor.updated_age_sec, HL.at))}`);
+  if (d.supervisor.detector_restarts) meta.push(`dedektör yeniden başlatma: ${d.supervisor.detector_restarts}`
+    + (d.supervisor.last_restart_age_sec != null ? ` (son ${fmtAgo(agoNow(d.supervisor.last_restart_age_sec, HL.at))})` : ""));
+  $("hlSup").replaceChildren(el("b", { text: "Dedektör süreç gözetimi:" }), hsBadge(S.state, S.reason),
+    el("span", { text: supWhy }), el("p", { class: "why", text: meta.join(" · ") }),
+    TECH && d.supervisor.technical ? techDetails(d.supervisor.technical) : null);
+  const cnt = Object.fromEntries(HS_ORDER.map(s => [s, 0]));
+  cams.forEach(c => { cnt[HS_TR[c.state] ? c.state : "UNKNOWN"]++; });
+  $("hlCounts").replaceChildren(...HS_ORDER.map(s => el("div", { class: `hc-${s}` }, el("b", { text: String(cnt[s]) }), el("span", { text: HS_TR[s] }))));
+  $("hlList").replaceChildren(...(cams.length ? cams.map(healthCard)
+    : [el("div", { class: "empty", text: "Yetkili olduğunuz kamera yok veya henüz hiçbir kameradan veri alınmadı." })]));
+}
+async function loadHealth() {
+  if (HL.busy) return;
+  HL.busy = true;
+  const gen = SESSION;
+  if (!HL.data) setStatus("hlStatus", "Yükleniyor…");
+  try {
+    const d = await getJSON("/api/health/cameras");
+    HL.data = d; HL.at = Date.now(); HL.okAt = HL.at;
+    setStatus("hlStatus", `Son güncelleme ${new Date(HL.at).toLocaleTimeString("tr-TR")}; ekran açıkken ${d.poll_after_sec} sn'de bir yenilenir.`
+      + (d.inventory === "unavailable" ? " Kamera listesi veritabanından okunamadı; yalnız veri gelen kameralar gösteriliyor." : ""));
+  } catch (e) {
+    if (gen !== SESSION || (e instanceof ApiError && e.status === 0)) return;   // önceki oturum: yazılmaz
+    setStatus("hlStatus", `Sağlık bilgisi alınamadı: ${e.message || "Dashboard sunucusuna ulaşılamıyor."}`, true);
+  } finally { HL.busy = false; }
+  if (gen === SESSION && !$("view-health").hidden) renderHealth();
+}
+function startHealth() {
+  stopHealth();
+  loadHealth();
+  HL.timer = setInterval(() => { if (!document.hidden) loadHealth(); }, 10000);
+}
+function stopHealth() { if (HL.timer) { clearInterval(HL.timer); HL.timer = null; } }
+$("hlRefresh").onclick = () => loadHealth();
+document.addEventListener("visibilitychange", () => { if (!document.hidden && HL.timer) loadHealth(); });
+
 /* --- sekmeler --- */
-const VIEWS = ["live", "history", "stats", "runs"];
+const VIEWS = ["live", "health", "history", "stats", "runs"];
 async function refreshView(v) {
   const st = { history: "hStatus", stats: "sStatus", runs: "rStatus" }[v];
   if (st) setStatus(st, "Yükleniyor…");          // kameralar yüklenirken önceki filtrenin eski sonucu yeni filtreyle yan yana görünmesin
@@ -1310,6 +1504,8 @@ function showView(v, user) {
   if (!VIEWS.includes(v) || (v === "live" && !LIVE_OK) || (v === "runs" && !TECH)) v = LIVE_OK ? "live" : "stats";
   VIEWS.forEach(x => { $("view-" + x).hidden = x !== v; $("tab-" + x).setAttribute("aria-selected", String(x === v)); });
   if (user) window.history.replaceState(null, "", v === "live" ? location.pathname : "#" + v);
+  if (v === "health") { startHealth(); return; }
+  stopHealth();
   if (v !== "live") refreshView(v);
 }
 document.querySelectorAll(".tabs button").forEach(b => { b.onclick = () => showView(b.dataset.view, true); });
@@ -1340,8 +1536,9 @@ let SCORES = false, TECH = false, SESSION = 0;
 const ROLE_TR = { admin: "Yönetici", supervisor: "Kullanıcı", viewer: "İzleyici" };   // supervisor = "user" rolü
 function clearUserData() {         // önceki kullanıcının verisi (görüntüler dahil) gizli DOM'da kalmasın
   for (const id of ["hTable", "rTable", "rCams", "sTiles", "sChart", "sCams", "sStatusTbl", "sDailyTable", "sReview",
-                    "detailBody", "peopleWrap", "covWrap"]) $(id).replaceChildren();
-  for (const id of ["hStatus", "sStatus", "rStatus"]) setStatus(id, "");
+                    "detailBody", "peopleWrap", "covWrap", "hlSup", "hlCounts", "hlList"]) $(id).replaceChildren();
+  for (const id of ["hStatus", "sStatus", "rStatus", "hlStatus"]) setStatus(id, "");
+  stopHealth(); HL.data = null; HL.at = 0; HL.okAt = 0;
   $("hMore").hidden = true; $("rMore").hidden = true; $("hRunChip").hidden = true;
   H.cursor = null; H.run = null; R.cursor = null; lastDaily = [];
   DETAIL_CACHE.clear(); DETAIL_SEQ++;              // önceki oturumun detay yanıtları yeni kullanıcıya gösterilmez

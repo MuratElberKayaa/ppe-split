@@ -140,5 +140,6 @@ def test_events_survive_crash_restart_and_lost_ack_without_loss_or_duplicates(tm
     # supervisor yalnız kendi dosyalarına dokundu
     assert {p: _sha(p) for p in before} == before
     own = {"supervisor.lock", "supervisor.status.json", "supervisor.events.jsonl", "detector.state.json",
-           "detector.log", "detector.stop"}
+           "detector.log", "detector.stop", "export"}                    # export/: FAZ 06-A dashboard dışa aktarımı
     assert {p.name.removesuffix(".tmp") for p in (tmp_path / "run").iterdir()} <= own
+    assert {p.name.removesuffix(".tmp") for p in (tmp_path / "run" / "export").iterdir()} == {"supervisor.health.json"}

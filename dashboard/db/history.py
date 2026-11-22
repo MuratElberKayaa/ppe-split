@@ -318,6 +318,12 @@ def list_cameras(s: Session, *, active_window: float, camera_scope=None) -> list
     return [dict(r) for r in rows]
 
 
+def camera_inventory(s: Session, limit: int = 1000) -> list:
+    """FAZ 06-A sağlık ekranı: yalnız kimlik, ad, son görülme (sayım/alt sorgu yok; kapsam çağıranda süzülür)."""
+    rows = s.execute(select(CAM.c.id, CAM.c.name, CAM.c.last_seen_at).order_by(CAM.c.id).limit(limit)).mappings().all()
+    return [dict(r) for r in rows]
+
+
 def _run_select(active_window: float):
     persons = select(func.count()).where(PRR.c.run_id == RUN.c.id).scalar_subquery()
     persons_viol = select(func.count()).where(PRR.c.run_id == RUN.c.id, PRR.c.ever_violation).scalar_subquery()

@@ -1,0 +1,28 @@
+# FAZ 06-A: kamera / süreç gözetimi sağlığını dashboard'da göstermek için supervisor dışa aktarım klasörünü dashboard
+# container'ına SALT OKUNUR bağlar. VARSAYILAN DAĞITIMIN PARÇASI DEĞİLDİR; yalnız açık kararla:
+#   docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d
+# (LAN dağıtımında: -f docker-compose.yml -f docker-compose.lan.yml -f docker-compose.observability.yml)
+#
+# Önkoşul: supervisor (detector/supervisor.py run) en az bir kez çalışmış olmalı; klasörü kendisi oluşturur ve
+# yalnız kullanıcıya (+SYSTEM, Administrators) açar. create_host_path: false Linux Docker Engine'de eksik klasörde
+# başlatmayı DURDURUR; Docker Desktop (Windows) ise eksik klasörü yine de BOŞ olarak oluşturur (FAZ 06-A'da ölçüldü).
+# Bu durumda dashboard "Veri yok" gösterir ve supervisor ilk başlatmada boş klasörün izinlerini kendisi kısıtlar.
+# Yalnız supervisor.health.json okunur: PID, dosya yolu, olay geçmişi, kaynak adresi, token içermez
+# (şema 'ppe.supervisor-health/1'). Dashboard bu klasöre YAZAMAZ; supervisor dashboard'a bağımlı değildir.
+# Kapatmak: bu dosyayı -f listesinden çıkarıp `up -d` (dashboard "Süreç gözetimi bağlı değil" gösterir).
+name: ppe-split
+
+services:
+  dashboard:
+    environment:
+      SUPERVISOR_HEALTH_FILE: /run/ppe-supervisor/supervisor.health.json
+      SUPERVISOR_HEALTH_STALE_SEC: ${SUPERVISOR_HEALTH_STALE_SEC:-15}
+      SUPERVISOR_HEALTH_MAX_SKEW_SEC: ${SUPERVISOR_HEALTH_MAX_SKEW_SEC:-300}
+      HEALTH_INGEST_STALE_SEC: ${HEALTH_INGEST_STALE_SEC:-20}
+    volumes:
+      - type: bind
+        source: ${PPE_SUPERVISOR_EXPORT_DIR:-./detector/run/export}
+        target: /run/ppe-supervisor
+        read_only: true
+        bind:
+          create_host_path: false

@@ -1,0 +1,79 @@
+{
+ "schema": "ppe.supervisor-health/1",
+ "instance_id": "a1a1a1a1a1a1a1a1",
+ "seq": 1,
+ "generated_at": "2027-01-15T08:00:00Z",
+ "interval_sec": 2.0,
+ "supervisor": {
+  "state": "running",
+  "reason": null,
+  "health": "healthy",
+  "health_reason": null,
+  "uptime_sec": 120.0,
+  "breaker": {
+   "state": "closed",
+   "trips": 0,
+   "consecutive_failures": 0
+  },
+  "next_start_in_sec": null,
+  "memory_gate": {
+   "blocked": false,
+   "available_mb": 4000,
+   "required_mb": 2048
+  },
+  "last_critical": {
+   "reason": "camA:dead",
+   "age_sec": 60.0
+  },
+  "camera_restart": true
+ },
+ "detector": {
+  "session_id": "b2b2b2b2b2b2b2b2",
+  "state": "running",
+  "uptime_sec": 30.0,
+  "starts": 2,
+  "restarts": 1,
+  "last_restart_age_sec": 30.0,
+  "last_exit": {
+   "class": "crash",
+   "reason": "exit_1",
+   "age_sec": 31.0,
+   "forced": false
+  },
+  "main_loop": {
+   "state": "running",
+   "heartbeat_age_sec": 0.4
+  }
+ },
+ "cameras": {
+  "camA": {
+   "health": "healthy",
+   "state": "ok",
+   "reason": null,
+   "severity": "ok",
+   "flags": [],
+   "heartbeat_age_sec": 1.1,
+   "last_frame_age_sec": 0.2,
+   "reconnects": 0,
+   "restarts": 1,
+   "last_restart_age_sec": 40.0,
+   "last_exit": {
+    "class": "crash",
+    "reason": "exit_1",
+    "age_sec": 40.0,
+    "forced": false
+   },
+   "breaker": "closed",
+   "next_start_in_sec": null,
+   "memory_blocked": false,
+   "delivery": {
+    "state": "ok",
+    "pending": 0,
+    "oldest_pending_age_sec": null,
+    "dead_letters": 0,
+    "quarantine": 0,
+    "warnings": []
+   }
+  }
+ }
+}

@@ -21,6 +21,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
 
+import camhealth
 import observability as ops
 from auth import routes as auth_routes
 from auth import security
@@ -50,6 +51,11 @@ MAX_REPORT_ROWS = int(os.getenv("MAX_REPORT_ROWS", 5000))
 MAX_EVENTS_BODY_BYTES = int(os.getenv("MAX_EVENTS_BODY_BYTES", 8 * 1024 * 1024))   # /ingest/events (outbox batch)
 HEARTBEAT_SEC = float(os.getenv("HEARTBEAT_SEC", 30))     # olaysız karelerde en sık DB canlılık yazımı
 WS_RECHECK_SEC = float(os.getenv("WS_RECHECK_SEC", 15))   # açık WebSocket'te oturumun yeniden doğrulanma aralığı
+# FAZ 06-A kamera/supervisor sağlığı (camhealth.py). SUPERVISOR_HEALTH_FILE boş = supervisor bilgisi kapalı (yalnız
+# ingest verisi kullanılır). Dosya Windows host'taki supervisor'ın dışa aktarımıdır; container'a SALT OKUNUR bağlanır.
+SUPERVISOR_HEALTH_FILE = os.getenv("SUPERVISOR_HEALTH_FILE", "").strip() or None
+HEALTH_INGEST_STALE_SEC = float(os.getenv("HEALTH_INGEST_STALE_SEC", 20))   # bu kadar kare gelmezse ingest bayat
+HEALTH_POLL_AFTER_SEC = 10                                                 # arayüz yoklama aralığı (sunucu önerisi)
 
 log = logging.getLogger("ppe.ingest")
 for _w in security.validate_config(tuple(t for t in (INGEST_TOKEN, INGEST_TOKEN_NEXT) if t)):
@@ -91,6 +97,7 @@ class Cam:
         self.id, self.idx, self.name = cid, idx, name
         self.cond = threading.Condition()
         self.jpeg, self.frame_no, self.last_ingest = None, 0, 0.0
+        self.last_ingest_mono = None          # FAZ 06-A: sağlık tazeliği için sunucu monotonic gözlem zamanı
         self.summary = dict(EMPTY_SUMMARY)
         self.people = []
         self.report = []
@@ -144,6 +151,15 @@ def _rlog(key, msg, every=10.0):
     if now - _LAST_LOG.get(key, -every) >= every:
         _LAST_LOG[key] = now
         log.warning(msg)
+
+
+SUP_FEED = camhealth.SupervisorFeed(
+    SUPERVISOR_HEALTH_FILE, stale_sec=float(os.getenv("SUPERVISOR_HEALTH_STALE_SEC", 15)),
+    max_skew_sec=float(os.getenv("SUPERVISOR_HEALTH_MAX_SKEW_SEC", 300)),
+    poll_sec=float(os.getenv("SUPERVISOR_HEALTH_POLL_SEC", 1)),
+    on_invalid=lambda code: _rlog("suphealth", f"UYARI: supervisor sağlık dosyası reddedildi ({code}); kamera "
+                                               f"sağlığı 'bilinmiyor' gösteriliyor.", 60.0))
+SUP_FEED.start()                                  # yapılandırılmamışsa hiçbir şey yapmaz
 
 
 def get_cam(cid: str, name: Optional[str] = None) -> Cam:
@@ -371,6 +387,7 @@ def ingest_frame(request: Request, frame: UploadFile = File(...), payload: str =
         cam.jpeg = jpg
         cam.frame_no += 1
         cam.last_ingest = time.time()
+        cam.last_ingest_mono = time.monotonic()
         cam.meta.update(_safe_meta(data.meta))
         cam.summary = data.summary if data.summary is not None else cam.summary
         cam.people = data.people
@@ -706,11 +723,86 @@ def ops_metrics(ctx: AuthCtx = Depends(require("admin"))):
                         "width": m.get("width"), "height": m.get("height"),
                         "people": c.summary.get("people"), "analyzing": c.summary.get("analyzing"),
                         "health": m.get("health"), "outbox": m.get("outbox")})
+    v = SUP_FEED.view()
     return {"generated_at": _iso(datetime.now(timezone.utc)), "build": BUILD_INFO, **ops.REG.snapshot(),
             "cameras": cameras,
+            "supervisor_health": {"freshness": v["freshness"], "age_sec": v["age_sec"], "confirmed": v["confirmed"],
+                                  "invalid_reason": v["invalid_reason"], "clock_skew_sec": v["skew_sec"],
+                                  "feed": v["stats"]},
             "postgres": _DB_STATUS.get(), "snapshot_storage": _STORAGE.get(),
             "notes": ["sayaçlar dashboard süreci yeniden başlayınca sıfırlanır",
                       "track sayısı benzersiz kişi sayısı değildir; ANALIZ uygun sayılmaz"]}
+
+
+# ---------------- FAZ 06-A: kamera ve süreç gözetimi sağlığı (salt okuma) ----------------
+# Telemetri DB'ye YAZILMAZ ve olay/incident tablolarıyla karışmaz; yalnız bellekteki son durum + cameras tablosundan
+# kimlik/ad (önbellekli). Uzaktan yeniden başlatma/kontrol ucu YOKTUR. Yanıtta PID, dosya yolu, kaynak adresi, hata
+# metni veya token bulunmaz; teknik ayrıntı (oturum kimlikleri, ham kodlar, teslim kuyruğu) yalnız admin'e gider.
+def _inventory():
+    try:
+        with get_session() as s:
+            return history.camera_inventory(s)
+    except (SQLAlchemyError, RuntimeError) as exc:
+        _rlog("inventory", f"UYARI: kamera listesi okunamadı ({type(exc).__name__}); sağlık ekranı canlı veriyle sürüyor.")
+        return None
+
+
+_INVENTORY = ops.Cached(_inventory, ttl=30.0)
+
+
+def _health_entries(ctx: AuthCtx, view: dict) -> tuple:
+    """Kapsamdaki kameralar: cameras tablosu ∪ canlı ingest ∪ supervisor dışa aktarımındaki kimlikler."""
+    inv = _INVENTORY.get()
+    entries: dict = {}
+    for row in inv or []:
+        if ctx.camera_ok(row["id"]):
+            entries[row["id"]] = {"camera_id": row["id"], "name": row["name"], "last_seen_at": _iso(row["last_seen_at"]),
+                                  "ingest": None}
+    with LOCK:
+        cams = list(CAMS.values())
+    for c in cams:
+        if not ctx.camera_ok(c.id):
+            continue
+        with c.cond:
+            m = dict(c.meta)
+            mono = c.last_ingest_mono
+        e = entries.setdefault(c.id, {"camera_id": c.id, "name": c.name, "last_seen_at": None, "ingest": None})
+        e["name"] = c.name
+        e["ingest"] = {"mono": mono, "status": m.get("status"), "health": m.get("health"), "outbox": m.get("outbox"),
+                       "proc_fps": m.get("proc_fps")}
+    for cid in view["camera_ids"]:
+        if ctx.camera_ok(cid):
+            entries.setdefault(cid, {"camera_id": cid, "name": cid, "last_seen_at": None, "ingest": None})
+    return list(entries.values()), inv is not None
+
+
+def _health_report(ctx: AuthCtx) -> dict:
+    view = SUP_FEED.view()
+    entries, inv_ok = _health_entries(ctx, view)
+    out = camhealth.build(view, entries, now=time.monotonic(), now_wall=time.time(), technical=ctx.technical,
+                          ingest_stale_sec=HEALTH_INGEST_STALE_SEC)
+    out["inventory"] = "ok" if inv_ok else "unavailable"
+    out["poll_after_sec"] = HEALTH_POLL_AFTER_SEC
+    return out
+
+
+@app.get("/api/health/cameras")
+def health_cameras(ctx: AuthCtx = Depends(require("viewer"))):
+    """Yetkili kameraların sağlık durumu (HEALTHY/DEGRADED/DISCONNECTED/RESTARTING/FATAL/UNKNOWN) + süreç gözetimi."""
+    return JSONResponse(_health_report(ctx))
+
+
+@app.get("/api/health/cameras/{camera_id}")
+def health_camera(camera_id: str, ctx: AuthCtx = Depends(require("viewer"))):
+    """Tek kamera. Kapsam dışı veya bilinmeyen kamera aynı 404 (var/yok bilgisi sızmaz)."""
+    if not camhealth.CAMERA_ID.match(camera_id) or not ctx.camera_ok(camera_id):
+        raise HTTPException(status_code=404, detail="bulunamadı")
+    rep = _health_report(ctx)
+    cam = next((c for c in rep["cameras"] if c["camera_id"] == camera_id), None)
+    if cam is None:
+        raise HTTPException(status_code=404, detail="bulunamadı")
+    return JSONResponse({"generated_at": rep["generated_at"], "supervisor": rep["supervisor"], "camera": cam,
+                         "poll_after_sec": rep["poll_after_sec"]})
 
 
 @app.get("/healthz")
