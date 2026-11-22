@@ -17,6 +17,11 @@ Ne yapar:
   - Kullanıcı durdurması (stop komutu, Ctrl+C) kontrollü kapanıştır (dedektör run'ları 'interrupted' bitirir, outbox
     boşaltılır); yeniden başlatma tetiklemez.
   - Aynı çalışma klasöründe ikinci supervisor reddedilir (OS dosya kilidi).
+  - FAZ 05-B: kamera bazlı kurtarma (camera_restart, varsayılan açık -> PPE_CAMERA_RESTART=1): çöken kamera işçisini
+    dedektörün kendisi yeniden başlatır (camwatch.py); supervisor bunu manifest'ten 'restarting' olarak görür ve tüm
+    dedektörü yeniden başlatmaz. Yeni işçinin PID'i değişince önceki işçinin sağlık/teslim gözlemleri taşınmaz.
+    Durumlar ayrıca normalize sağlık etiketiyle raporlanır: healthy, degraded, disconnected, restarting, fatal,
+    unknown (+ starting, stopped).
   - Durum: <run>/supervisor.status.json, olay geçmişi: <run>/supervisor.events.jsonl, dedektör çıktısı:
     <run>/detector.log. Hiçbirine ortam değişkeni, argüman, kamera adresi veya token yazılmaz. Supervisor detector/.env
     dosyasını OKUMAZ (dedektör kendi sürecinde okur; eski davranış).
@@ -26,7 +31,6 @@ docs/productization/PHASE_05_SUPERVISOR_REPORT.md §10."""
 import argparse
 import json
 import os
-import random
 import secrets
 import signal
 import sys
@@ -72,6 +76,7 @@ class Config:
     health_stale_sec: float = 90.0       # kamera sağlık dosyası bu kadar güncellenmezse: yanıt vermiyor
     hang_sec: float = 300.0              # kaynak bağlı ama bu kadar süredir kare işlenmiyor: hat dondu
     restart_on_hang: bool = True
+    camera_restart: bool = True          # FAZ 05-B: çöken kamera işçisi yalnız kendisi yeniden başlatılır
     camera_down_critical_sec: float = 600.0
     fatal_reminder_sec: float = 600.0
     log_max_bytes: int = 20 * MiB
@@ -106,64 +111,77 @@ def config_from_env(cfg: Config, environ=None) -> Config:
 
 
 # ---------------------------------------------------------------- yeniden başlatma politikası
-@dataclass
-class Decision:
-    action: str            # restart | open | fatal
-    delay: float | None
-    reason: str
-
-
-class RestartPolicy:
-    """Saf karar mantığı (saat dışarıdan verilir; testte sahte saat). Başarısızlık türleri: crash, resource, hang
-    (yeniden başlatılabilir) ve fatal (asla otomatik yeniden başlatılmaz)."""
-
-    def __init__(self, cfg: Config, rng=None):
-        self.cfg, self.rng = cfg, rng or random.Random()
-        self.recent: deque = deque()
-        self.consecutive = self.trips = self.total_failures = 0
-        self.half_open = False
-
-    def mark_stable(self) -> None:
-        self.recent.clear()
-        self.consecutive = self.trips = 0
-        self.half_open = False
-
-    def backoff(self, n: int) -> float:
-        c = self.cfg
-        base = min(c.backoff_max_sec, c.backoff_base_sec * c.backoff_factor ** max(0, n - 1))
-        return round(base * self.rng.uniform(1 - c.backoff_jitter, 1 + c.backoff_jitter), 2)
-
-    def on_failure(self, now: float, kind: str, uptime: float, reason: str) -> Decision:
-        c = self.cfg
-        if kind == "fatal":
-            return Decision("fatal", None, reason)
-        if uptime >= c.stable_sec:                      # uzun ve sağlıklı çalışmış oturum: geçmiş temizlenir
-            self.mark_stable()
-        self.total_failures += 1
-        self.consecutive += 1
-        self.recent.append(now)
-        while self.recent and now - self.recent[0] > c.breaker_window_sec:
-            self.recent.popleft()
-        if self.half_open or len(self.recent) >= c.breaker_failures:
-            self.trips += 1
-            self.recent.clear()
-            if self.trips > c.breaker_max_trips:
-                return Decision("fatal", None, "restart_storm")
-            self.half_open = True                       # cooldown sonrası tek deneme; çökerse hemen yeniden açılır
-            return Decision("open", c.breaker_cooldown_sec, reason)
-        delay = self.backoff(self.consecutive)
-        if kind == "resource":
-            delay = max(delay, c.resource_backoff_min_sec)
-        return Decision("restart", delay, reason)
-
-    def snapshot(self) -> dict:
-        return {"consecutive_failures": self.consecutive, "failures_in_window": len(self.recent),
-                "trips": self.trips, "half_open": self.half_open, "total_failures": self.total_failures}
+# FAZ 05-B: saf politika runstate'e taşındı (kamera başına kurtarma da aynı sınıfı kullanır); burada yeniden dışa
+# aktarılır (mevcut çağıranlar ve testler supervisor.RestartPolicy / supervisor.Decision kullanır).
+Decision = runstate.Decision
+RestartPolicy = runstate.RestartPolicy
 
 
 # ---------------------------------------------------------------- sağlık
 OK, INFO, DEGRADED, CRITICAL = "ok", "info", "degraded", "critical"
 SIGNAL_FLAGS = ("no_signal", "frozen", "lagging", "stalled")
+
+# FAZ 05-B normalize sağlık etiketleri (operatör/dashboard için; ayrıntılı 'state' + 'severity' korunur).
+HEALTHY, H_DEGRADED, DISCONNECTED, RESTARTING, FATAL, UNKNOWN = \
+    "healthy", "degraded", "disconnected", "restarting", "fatal", "unknown"
+STARTING, STOPPED = "starting", "stopped"
+HEALTH_LABELS = (HEALTHY, H_DEGRADED, DISCONNECTED, RESTARTING, FATAL, UNKNOWN, STARTING, STOPPED)
+
+
+def camera_health(cam: dict, restart_on_hang: bool = True) -> str:
+    """Kamera ayrıntılı durumu -> etiket. Kural: doğrulanamayan asla 'healthy' değildir; bağlantı kaybı 'disconnected'
+    (arıza değil); otomatik kurtarma yolda ise 'restarting'; otomatik kurtarma yoksa 'fatal'."""
+    st = cam.get("state")
+    if st == "ok":
+        return HEALTHY if cam.get("severity") == OK else H_DEGRADED
+    if st == "stalled":
+        return H_DEGRADED
+    if st == "camera_unavailable":
+        return DISCONNECTED
+    if st in ("starting", "waiting_first_frame"):
+        return STARTING
+    if st in ("restarting", "dead"):
+        return RESTARTING
+    if st in ("hung", "unresponsive"):
+        return RESTARTING if restart_on_hang else H_DEGRADED
+    if st == "failed":
+        return FATAL
+    if st in ("ended", "stopped"):
+        return STOPPED
+    return UNKNOWN                                       # no_health, unknown_state, ...
+
+
+def overall_health(sup_state: str, ev: dict | None, restart_on_hang: bool = True) -> tuple[str, str | None]:
+    """(etiket, neden): supervisor + dedektör + kameraların toplamı. 'healthy' yalnız her kamera doğrulanmış
+    sağlıklıysa; supervisor fatal -> fatal; geri çekilme/devre/bellek bekleme/yeniden başlatma -> restarting."""
+    if sup_state == "fatal":
+        return FATAL, "supervisor_fatal"
+    if sup_state in ("backoff", "circuit_open", "waiting_memory", "restarting"):
+        return RESTARTING, sup_state
+    if sup_state in ("stopping", "stopped", "completed"):
+        return STOPPED, sup_state
+    if not ev:
+        return (STARTING, None) if sup_state in ("starting", "running") else (UNKNOWN, sup_state)
+    ml = (ev.get("main_loop") or {}).get("state")
+    if ml == "unresponsive":
+        return (RESTARTING if restart_on_hang else H_DEGRADED), "main_loop_unresponsive"
+    if ml == "starting":
+        return STARTING, None
+    if ml in ("unknown", None):
+        return UNKNOWN, "run_state_missing"
+    labels = [c.get("health") for c in (ev.get("cameras") or {}).values()]
+    if not labels:
+        return UNKNOWN, "no_cameras"
+    if all(x == HEALTHY for x in labels):
+        return HEALTHY, None
+    if all(x == STARTING for x in labels):
+        return STARTING, None
+    if all(x == DISCONNECTED for x in labels):
+        return DISCONNECTED, "all_cameras_disconnected"
+    if all(x == FATAL for x in labels):
+        return FATAL, "all_cameras_failed"
+    bad = sorted({x for x in labels if x != HEALTHY})
+    return H_DEGRADED, "cameras:" + ",".join(bad)
 
 
 class HealthMonitor:
@@ -207,18 +225,24 @@ class HealthMonitor:
             self.manifest = m
         workers = (self.manifest or {}).get("workers") or {}
         for cid, w in workers.items():
-            c = self.cams.setdefault(cid, {"stamp": None, "changed": None, "doc": None, "status_stamp": None,
-                                           "status_changed": None, "status": None, "events_sent": None,
-                                           "last_event_at": None})
+            c = self.cams.setdefault(cid, {"pid": None, "since": now, "since_wall": wall, "incarnations": 0})
+            if w.get("pid") != c["pid"]:
+                # FAZ 05-B: yeni işçi (kamera bazlı yeniden başlatma) = yeni PID. Önceki işçinin sağlık/teslim
+                # gözlemleri TAŞINMAZ; kamera başlangıç toleransı bu andan itibaren yeniden işler.
+                c.update(pid=w.get("pid"), since=now, since_wall=wall, incarnations=c["incarnations"] + 1,
+                         stamp=None, changed=None, doc=None, status_stamp=None, status_changed=None, status=None,
+                         events_sent=None, heartbeat_at=None)
+                c.setdefault("last_event_at", None)
             hp = Path(w["health_file"]) if w.get("health_file") else None
             st = runstate.file_stamp(hp)
             if st is not None and st != c["stamp"]:
                 doc = runstate.read_json(hp)
                 if doc is not None and w.get("pid") is not None and doc.get("pid") == w.get("pid"):
-                    c["stamp"], c["changed"], c["doc"] = st, now, doc
+                    c["stamp"], c["changed"], c["doc"], c["heartbeat_at"] = st, now, doc, wall
             sp = Path(w["status_file"]) if w.get("status_file") else None
             st = runstate.file_stamp(sp)
-            if st is not None and st != c["status_stamp"] and st[0] / 1e9 >= self.started_wall - 1:
+            floor = max(self.started_wall, c["since_wall"] if c["incarnations"] > 1 else 0.0)
+            if st is not None and st != c["status_stamp"] and st[0] / 1e9 >= floor - 1:
                 doc = runstate.read_json(sp)
                 if doc is not None and doc.get("camera_id") == cid:
                     c["status_stamp"], c["status_changed"], c["status"] = st, now, doc
@@ -250,7 +274,11 @@ class HealthMonitor:
                 main_state = "running"
         cams, starting = {}, main_state == "starting"
         for cid, w in ((self.manifest or {}).get("workers") or {}).items():
-            cam = self._camera(cid, w, now, wall, grace)
+            obs = self.cams.get(cid) or {}
+            cam_grace = grace or (obs.get("incarnations", 0) > 1
+                                  and now - obs.get("since", now) < cfg.startup_grace_sec)
+            cam = self._camera(cid, w, now, wall, cam_grace)
+            cam["health"] = camera_health(cam, cfg.restart_on_hang)
             cams[cid] = cam
             if cam["severity"] == CRITICAL:
                 critical.append(f"{cid}:{cam['state']}")
@@ -272,11 +300,27 @@ class HealthMonitor:
     def _camera(self, cid, w, now, wall, grace) -> dict:
         cfg = self.cfg
         c = self.cams.get(cid) or {}
-        out = {"state": "unknown", "severity": DEGRADED, "reason": None, "last_frame_age_sec": None,
-               "last_inference_at": None, "flags": [], "reconnects": None, "delivery": self._delivery(c),
+        out = {"state": "unknown", "severity": DEGRADED, "reason": None, "pid": w.get("pid"),
+               "last_frame_age_sec": None, "last_inference_at": None,
+               "last_heartbeat_at": runstate._iso(c["heartbeat_at"]) if c.get("heartbeat_at") else None,
+               "last_heartbeat_age_sec": round(now - c["changed"], 1) if c.get("changed") is not None else None,
+               "flags": [], "reconnects": None, "delivery": self._delivery(c),
                "last_event_delivered_at": c.get("last_event_at")}
+        if "restarts" in w:                              # FAZ 05-B: kamera bazlı kurtarma bilgisi (manifest'ten)
+            out["recovery"] = {k: w.get(k) for k in ("state", "restarts", "last_exit", "next_start_in_sec",
+                                                     "breaker", "memory_blocked", "memory")}
         if out["delivery"]["state"] not in ("ok", "unknown"):
             out["flags"].append("delivery_" + out["delivery"]["state"])
+        rec = w.get("state") if "restarts" in w else None
+        if not w.get("alive") and rec in ("backoff", "waiting_memory", "circuit_open"):
+            # işçi öldü ama dedektör yalnız bu kamerayı yeniden başlatacak: dedektör arızası değil, tüm dedektör
+            # yeniden başlatılmaz (_restart yok). Devre açıkken kamera uzun süre çalışmaz -> kritik.
+            out.update(state="restarting", reason=rec if rec != "backoff" else (w.get("reason") or "backoff"),
+                       severity=CRITICAL if rec == "circuit_open" else DEGRADED)
+            return out
+        if not w.get("alive") and rec == "failed":
+            out.update(state="failed", severity=CRITICAL, reason=w.get("reason"))
+            return out
         if not w.get("alive"):
             cls, reason = runstate.classify_exit(w.get("exitcode"))
             out["reason"] = reason
@@ -369,6 +413,7 @@ class Supervisor:
         self.next_start = 0.0
         self.history: deque = deque(maxlen=self.cfg.history_max)
         self.last_eval: dict = {}
+        self.memory_gate: dict | None = None     # son başlatma öncesi bellek kapısı kararı (FAZ 05-B görünürlük)
         self._stop = threading.Event()
         self._requested = None             # bu supervisor'ın istediği kapanışın nedeni (user_stop | hang:...)
         self._forced = False
@@ -458,7 +503,13 @@ class Supervisor:
     def _try_start(self, now: float) -> None:
         avail = self.mem_probe()
         need = self.cfg.min_available_mb * MiB
-        if need > 0 and avail is not None and avail < need:
+        blocked = need > 0 and avail is not None and avail < need
+        self.memory_gate = {"blocked": blocked, "enabled": need > 0,
+                            "available_mb": round(avail / MiB) if avail is not None else None,
+                            "required_mb": round(need / MiB), "checked_at": runstate._iso(time.time()),
+                            "blocked_since": (self.memory_gate or {}).get("blocked_since") or runstate._iso(time.time())
+                            if blocked else None}
+        if blocked:
             first = self.state != "waiting_memory"
             self.state, self.reason = "waiting_memory", "insufficient_memory"
             self.next_start = now + self.cfg.memory_recheck_sec
@@ -476,7 +527,8 @@ class Supervisor:
         _rotate(self.paths["det_log"], c.log_max_bytes, c.log_keep)
         env = dict(os.environ)
         env.update(PPE_SUPERVISOR_SESSION=self.session, PPE_RUN_STATE_FILE=str(self.paths["det_state"]),
-                   PPE_STOP_FILE=str(self.paths["det_stop"]), PYTHONUNBUFFERED="1")
+                   PPE_STOP_FILE=str(self.paths["det_stop"]), PYTHONUNBUFFERED="1",
+                   PPE_CAMERA_RESTART="1" if c.camera_restart else "0")
         if os.name == "nt":
             env["PPE_SUPERVISOR_JOB"] = "1"
         argv = [str(c.python), str(c.entry), *[str(a) for a in c.args]]
@@ -637,8 +689,13 @@ class Supervisor:
         app = ev.get("state") if ch is not None else (CRITICAL if self.state in ("fatal", "circuit_open",
                                                                                   "waiting_memory") else
                                                       INFO if self.state in ("stopped", "completed") else DEGRADED)
+        label, why = overall_health(self.state, ev if ch is not None else None, self.cfg.restart_on_hang)
+        cams_ev = ev.get("cameras", {}) if ch is not None else {}
         return {
-            "schema": 1, "updated_at": runstate._iso(time.time()),
+            "schema": 2, "updated_at": runstate._iso(time.time()),
+            "health": {"overall": label, "reason": why,
+                       "cameras": {cid: c.get("health") for cid, c in cams_ev.items()},
+                       "memory_gate": self.memory_gate, "camera_restart": self.cfg.camera_restart},
             "supervisor": {"pid": os.getpid(), "state": self.state, "reason": self.reason,
                            "started_at": self.started_at,
                            "next_start_in_sec": round(max(0.0, self.next_start - now), 1)
@@ -651,7 +708,7 @@ class Supervisor:
                          "last_exit": self.last_exit},
             "application": {"state": app, "critical": ev.get("critical", []), "degraded": ev.get("degraded", []),
                             "main_loop": ev.get("main_loop")},
-            "cameras": ev.get("cameras", {}),
+            "cameras": cams_ev,
             "resources": self._resources(),
             "last_critical": self.last_critical,
             "history": list(self.history),
@@ -701,10 +758,21 @@ def _rotate(path: Path, max_bytes: int, keep: int) -> None:
 
 def _fmt_status(s: dict, alive: bool) -> str:
     sup, det, app = s["supervisor"], s["detector"], s["application"]
-    lines = [f"Supervisor : {sup['state']}" + (f" ({sup['reason']})" if sup.get("reason") else "")
+    h = s.get("health") or {}
+    pol = sup.get("policy") or {}
+    breaker = "açık" if sup["state"] == "circuit_open" else "yarı açık" if pol.get("half_open") else "kapalı"
+    lines = [f"Sağlık     : {(h.get('overall') or '?').upper()}" + (f" ({h['reason']})" if h.get("reason") else "")
+             + ("" if alive else "  [supervisor çalışmıyor: bilinmiyor]"),
+             f"Supervisor : {sup['state']}" + (f" ({sup['reason']})" if sup.get("reason") else "")
              + ("" if alive else "  [ÇALIŞMIYOR — bu dosya son bilinen durumdur]") + f"  güncelleme {s['updated_at']}",
+             f"Devre      : {breaker}  açılma {pol.get('trips')}  ardışık hata {pol.get('consecutive_failures')}"
+             + (f"  sonraki deneme {sup['next_start_in_sec']} sn" if sup.get("next_start_in_sec") is not None else ""),
              f"Dedektör   : {det['state']}  PID {det['pid']}  çalışma {det['uptime_sec']} sn  yeniden başlatma "
              f"{det['restarts']}  son {det['last_restart_at']}"]
+    mg = h.get("memory_gate") or {}
+    if mg.get("blocked"):
+        lines.append(f"Bellek     : BAŞLATMA ENGELLENDİ — kullanılabilir {mg.get('available_mb')} MB < "
+                     f"{mg.get('required_mb')} MB ({mg.get('blocked_since')}'den beri)")
     if det.get("last_exit"):
         e = det["last_exit"]
         lines.append(f"Son kapanış: kod {e['code']} sınıf {e['class']} ({e['reason']}) {e['at']}"
@@ -718,9 +786,20 @@ def _fmt_status(s: dict, alive: bool) -> str:
         lines.append(f"  uyarı   {r}")
     for cid, c in (s.get("cameras") or {}).items():
         d = c.get("delivery") or {}
-        lines.append(f"  [{cid}] {c['state']} ({c['severity']}) son kare {c.get('last_frame_age_sec')} sn önce, "
+        rc = c.get("recovery") or {}
+        lines.append(f"  [{cid}] {c['state']} ({c['severity']}) [{c.get('health')}] son kare "
+                     f"{c.get('last_frame_age_sec')} sn önce, kalp atışı {c.get('last_heartbeat_age_sec')} sn önce, "
                      f"yeniden bağlanma {c.get('reconnects')}, teslim {d.get('state')} bekleyen {d.get('pending')}"
                      + (f" bayraklar {','.join(c['flags'])}" if c.get("flags") else ""))
+        if rc:
+            le = rc.get("last_exit") or {}
+            lines.append(f"      kamera yeniden başlatma {rc.get('restarts')}, devre "
+                         f"{(rc.get('breaker') or {}).get('state')}"
+                         + (f", son kapanış kod {le.get('code')} {le.get('class')} ({le.get('reason')}) {le.get('at')}"
+                            if le else "")
+                         + (f", sonraki deneme {rc['next_start_in_sec']} sn" if rc.get("next_start_in_sec") is not None
+                            else "")
+                         + (" [BELLEK BEKLENİYOR]" if rc.get("memory_blocked") else ""))
     if s.get("last_critical"):
         lines.append(f"Son kritik : {s['last_critical']['reason']} @ {s['last_critical']['at']}")
     r = s.get("resources") or {}

@@ -5,7 +5,10 @@ FAZ 01 ortam izolasyonu (FAIL-CLOSED):
   2. DETECTOR_ENV_FILE=none: detector._load_env() ve detector_env (token/URL yenileme) detector/.env'i HİÇ okumaz;
      üretim token'ı, kamera/YouTube adresleri ve ileride eklenecek anahtarlar test sürecine girmez.
      Belirli bir dosyayı sınayan testler DETECTOR_ENV_FILE'ı kendi geçici dosyalarına yönlendirir."""
+import atexit
 import os
+import shutil
+import tempfile
 import threading
 import time
 
@@ -22,6 +25,11 @@ os.environ["DETECTOR_ENV_FILE"] = "none"
 os.environ["VID_STRIDE"] = "1"
 os.environ["DASHBOARD_URL"] = "http://dashboard.test"
 os.environ["INGEST_TOKEN"] = ""
+# FAZ 05-B: makine düzeyi kamera kilitleri testte oturuma özel geçici klasörde (kullanıcının gerçek
+# %LOCALAPPDATA%\PPE-Detector\camera-locks klasörüne ve çalışan bir üretim dedektörünün kilitlerine dokunulmaz).
+_CAMLOCK_TMP = tempfile.mkdtemp(prefix="ppe-camlock-test-")
+os.environ["PPE_CAMERA_LOCK_DIR"] = _CAMLOCK_TMP
+atexit.register(shutil.rmtree, _CAMLOCK_TMP, True)
 
 
 def wait_until(cond, timeout=5.0, step=0.01):

@@ -75,7 +75,21 @@ cd detector
   `detector/run/detector.log`. Eşikler `supervisor.py run --help` (veya `SUPERVISOR_<AD>` ortam değişkeni).
 - Supervisor kapanınca (Görev Yöneticisi dahil) Windows dedektör ağacını da kapatır; yetim süreç kalmaz. Aynı outbox
   klasörünü kullanan ikinci dedektör ve aynı `run` klasöründe ikinci supervisor reddedilir.
-- Ayrıntı ve üretime alma koşulları: `docs/productization/PHASE_05_SUPERVISOR_REPORT.md`.
+- **Kamera bazlı kurtarma (FAZ 05-B, supervisor altında varsayılan açık):** tek kamera süreci çökerse yalnız o kamera
+  10 sn → 2 dk geri çekilmeyle yeniden başlatılır, diğer kameralar durmaz. Kamera başına devre kesici (10 dk'da 3 çökme
+  → 15 dk bekleme, 2 açılmadan sonra kamera `failed`, diğerleri sürer). İki farklı kamera 2 dk içinde çökerse tüm
+  dedektör yeniden başlatılır (eski yol). Kamera yeniden başlatmadan önce kullanılabilir RAM < 1500 MB ise bekler.
+  Kapatmak: `supervisor.py run --camera-restart 0`; eşikler `CAMERA_RECOVERY_<AD>` ortam değişkenleri.
+- **Makine düzeyi kamera kilidi (FAZ 05-B, her çalıştırma biçiminde):** aynı kamera (kimlik bilgisi farklı yazılmış
+  olsa bile) veya aynı dashboard + kamera kimliği, aynı makinede aynı Windows kullanıcısının başka bir dedektöründe
+  işleniyorsa — `OUTBOX_DIR` farklı olsa bile — ikinci süreç o kamerayı başlatmaz (çıkış kodu 5). Kilitler
+  `%LOCALAPPDATA%\PPE-Detector\camera-locks` altındadır (işletim sistemi kilidi; çökmede kendiliğinden bırakılır, elle
+  silmeyin). Farklı bilgisayarlar arasında koruma YOKTUR. `PPE_CAMERA_LOCK_DIR` klasörü değiştirir;
+  `DETECTOR_CAMERA_LOCK=0` kapatır (yalnız teşhis).
+- `supervisor.py status` ilk satırda tek kelimelik sağlık özeti verir: `HEALTHY`, `DEGRADED`, `DISCONNECTED`,
+  `RESTARTING`, `FATAL`, `UNKNOWN` (+ `STARTING`, `STOPPED`); `--json` makine okunur çıktıdır (şema 2).
+- Ayrıntı ve üretime alma koşulları: `docs/productization/PHASE_05_SUPERVISOR_REPORT.md`,
+  `docs/productization/PHASE_05B_SUPERVISOR_HARDENING_REPORT.md`.
 
 ## Kamera kimliği
 

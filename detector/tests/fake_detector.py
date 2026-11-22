@@ -5,6 +5,9 @@ gerçekten sınanır). Her başlatma FAKE_PLAN listesindeki sıradaki seçenekle
 Seçenekler (sözlük): cams, exit_code (+exit_after), crash_after (+crash_code; os._exit, worker'lar yetim kalır),
 hang_main_after, ignore_stop, no_manifest, worker_mode ('ok' | 'stall_after:T' | 'freeze_after:T' | 'disconnect'),
 worker_exit_after (+worker_exit_code), fake_worker_pid, mem_mb, outbox (emit, send_timeout, worker_crash_after).
+FAZ 05-B "watch": "real" -> ana süreç GERÇEK camwatch.watch'ı (kamera bazlı kurtarma dahil) çalıştırır; işçiler
+gerçek sırayla kamera kilidi (camlock: true, sources: {kamera: kaynak}, camlock_wait) -> sağlık -> outbox açar.
+Ek: workers: {kamera: [başlatma başına seçenekler]}, worker_mem_mb, crash_on_file, camera_mem_probe_mb.
 Güvenlik ağı: her süreç FAKE_MAX_LIFETIME sn sonra kendiliğinden çıkar (test çökse bile süreç sızmaz)."""
 import json
 import multiprocessing as mp
@@ -95,6 +98,118 @@ def worker(cid: str, opts: dict, inc_stop: str):
         time.sleep(0.1)
 
 
+# ---------------------------------------------------------------- FAZ 05-B: gerçek döngü modu (plan: "watch": "real")
+def _worker_opts(cid, opts) -> tuple[dict, int]:
+    """Kamera işçisinin kaçıncı başlatılışı olduğu (kamera bazlı yeniden başlatmada artar) ve o başlatmanın seçenekleri:
+    opts["workers"][cid] listesi (son eleman tekrarlanır) temel seçeneklerin üzerine yazılır."""
+    sd = Path(os.environ["FAKE_STATE_DIR"])
+    counter = sd / f"worker_inc_{cid}"
+    n = int(counter.read_text()) if counter.exists() else 0
+    counter.write_text(str(n + 1))
+    plan = (opts.get("workers") or {}).get(cid) or [{}]
+    return {**opts, **plan[min(n, len(plan) - 1)]}, n
+
+
+def worker_real(cid: str, opts: dict, stop):
+    """Gerçek stream_worker ile aynı sıra: kamera kilidi -> sağlık dosyası -> outbox -> döngü. Yalnız mp stop
+    olayına uyar (gerçek işçi gibi; durdurma dosyasını ana süreç okur)."""
+    opts, n = _worker_opts(cid, opts)
+    sd = Path(os.environ["FAKE_STATE_DIR"])
+    ballast = bytearray(int(opts.get("worker_mem_mb", 0)) * 1024 * 1024)  # noqa: F841 — model belleği yerine
+    for i in range(0, len(ballast), 4096):                                # sayfaları gerçekten ayır (RSS'e yansısın)
+        ballast[i] = 1
+    with open(sd / f"worker_pids_{cid}.txt", "a", encoding="utf-8") as f:
+        f.write(f"{n}:{os.getpid()}\n")
+    lock = None
+    if opts.get("camlock"):
+        import camlock
+        src = (opts.get("sources") or {}).get(cid, f"rtsp://10.9.9.9/{cid}")
+        lock = camlock.acquire_for_worker(cid, src, os.environ.get("FAKE_DASHBOARD_URL", "http://dash.fake"),
+                                          wait=float(opts.get("camlock_wait", 1.0)), log=lambda m: None)  # noqa: F841
+        (sd / f"lock_ok_{cid}_{os.getpid()}").write_text("x")
+    ob_dir = _outbox_dir()
+    health = ob_dir / f"{cid}.health.json"
+    mode = opts.get("worker_mode", "ok")
+    sender = None
+    if opts.get("outbox"):
+        import outbox
+        ob = outbox.Outbox(outbox.path_for(cid, ob_dir), cid)
+        o = opts["outbox"]
+        if o.get("emit"):
+            import base64
+            run_id = str(uuid.uuid4())
+            snap = base64.b64encode(f"jpeg-{cid}-{run_id}".encode() * 20).decode()
+            evs = [{"event_id": str(uuid.uuid4()), "run_id": run_id, "incident_id": str(uuid.uuid4()),
+                    "camera_id": cid, "type": "start", "t": i, "snapshot_b64": snap} for i in range(o["emit"])]
+            ob.put_events(evs)
+            (sd / f"emitted_{cid}_{os.getpid()}.json").write_text(json.dumps(evs))
+        sender = outbox.DurableSender(cid, cid, os.environ["FAKE_DASHBOARD_URL"], "", ob,
+                                      timeout=o.get("send_timeout", 1.0), backoff_base=0.05, backoff_max=0.3,
+                                      status_path=ob_dir / f"{cid}.status.json", status_every=0.2,
+                                      log=lambda m: None)
+        sender.start()
+    t_start = last_frame = time.monotonic()
+    state = "reconnecting" if mode == "disconnect" else "connected"
+    while True:
+        _alive_budget()
+        now = time.monotonic()
+        el = now - t_start
+        if stop.is_set():
+            if sender is not None:
+                sender.close(2.0)
+            runstate.write_json_atomic(health, _hdoc(cid, "stopped", 0.0, now - last_frame))
+            if lock is not None:
+                lock.release()
+            sys.exit(0)
+        ex = opts.get("worker_exit_after")
+        if ex is not None and el >= ex:
+            os._exit(int(opts.get("worker_exit_code", 1)))      # çökme: kilitleri OS bırakır
+        last_frame = now
+        runstate.write_json_atomic(health, _hdoc(cid, state, el, 0.0))
+        time.sleep(0.1)
+
+
+def main_real(opts, n, sd):
+    import camwatch
+    ob_dir = _outbox_dir()
+    ob_dir.mkdir(parents=True, exist_ok=True)
+    cams = opts.get("cams", ["camA", "camB"])
+    ctx = mp.get_context("spawn")
+    stop = ctx.Event()
+
+    def spawn(cid):
+        p = ctx.Process(target=worker_real, args=(cid, opts, stop), daemon=True)
+        p.start()
+        return p
+    procs = {cid: spawn(cid) for cid in cams}
+    writer = runstate.RunStateWriter.from_env(ob_dir)
+    files = {cid: {"health_file": str(ob_dir / f"{cid}.health.json"),
+                   "status_file": str(ob_dir / f"{cid}.status.json")} for cid in cams}
+    recovery = None
+    if camwatch.camera_restart_enabled():
+        mem = opts.get("camera_mem_probe_mb")                   # bellek kapısı senaryosu: sırayla dönen değerler
+        seq = list(mem) if mem else None
+
+        def probe():
+            return (seq.pop(0) if len(seq) > 1 else seq[0]) * 1024 * 1024
+        recovery = camwatch.CameraRecovery.from_env(mem_probe=probe if seq else None)
+    t0 = time.monotonic()
+
+    def sleep(dt):
+        _alive_budget()
+        el = time.monotonic() - t0
+        if opts.get("crash_after") is not None and el >= opts["crash_after"]:
+            os._exit(int(opts.get("crash_code", 1)))           # ani ölüm: worker'lar yetim kalır (job temizler)
+        trigger = sd / "crash_now"
+        if opts.get("crash_on_file") and trigger.exists():      # test tetikler (zamanlamadan bağımsız)
+            trigger.unlink()
+            os._exit(1)
+        time.sleep(dt)
+    sys.exit(camwatch.watch(procs, stop, writer, runstate.supervised(), files=files, sleep=sleep, tick=0.1,
+                            drain_timeout=2.0, shutdown_timeout=5.0, respawn=spawn if recovery else None,
+                            recovery=recovery, log=lambda m: print(m, flush=True)))
+
+
 def _hdoc(cid, state, state_for, lfa):
     flags = ["camera_disconnected"] if state in ("reconnecting", "disconnected") else []
     if state == "connected" and lfa >= 5:
@@ -112,6 +227,8 @@ def main():
     ballast = bytearray(int(opts.get("mem_mb", 0)) * 1024 * 1024)       # noqa: F841 — RSS ölçümü için
     if "exit_code" in opts and not opts.get("exit_after"):
         sys.exit(int(opts["exit_code"]))
+    if opts.get("watch") == "real":
+        return main_real(opts, n, sd)
     ob_dir = _outbox_dir()
     ob_dir.mkdir(parents=True, exist_ok=True)
     inc_stop = str(sd / f"inc_stop_{n}")

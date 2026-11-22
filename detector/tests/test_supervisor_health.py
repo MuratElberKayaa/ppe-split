@@ -4,6 +4,8 @@ Saat değerleri elle verilir (gerçek bekleme yok)."""
 import os
 import time
 
+import pytest
+
 import runstate as rs
 from supervisor import Config, HealthMonitor
 
@@ -212,3 +214,146 @@ def test_last_event_delivery_time_tracks_counter_changes(tmp_path):
     assert e.ev(20.0)["cameras"]["camA"]["last_event_delivered_at"] is None
     e.status(sent=5, mtime=time.time() + 1)
     assert e.ev(21.0)["cameras"]["camA"]["last_event_delivered_at"] is not None
+
+
+# ---------------------------------------------------------------- FAZ 05-B: kamera bazlı kurtarma ve sağlık etiketleri
+from supervisor import (DISCONNECTED, FATAL, H_DEGRADED, HEALTHY, RESTARTING, STARTING, STOPPED, UNKNOWN,  # noqa: E402
+                        camera_health, overall_health)
+
+PID_A2 = 4444
+
+
+def _manifest_rec(e, cam_state, alive, worker_pid, exitcode=None, restarts=0, reason=None):
+    """camA için kamera bazlı kurtarma bilgisi taşıyan manifest (camwatch.watch biçimi)."""
+    e.seq += 1
+    w = {"camA": {"pid": worker_pid, "alive": alive, "exitcode": exitcode, "state": cam_state, "reason": reason,
+                  "restarts": restarts, "last_exit": {"code": 1, "class": "crash", "reason": "exit_1"} if restarts or
+                  not alive else None, "next_start_in_sec": None if alive else 3.0,
+                  "breaker": {"state": "open" if cam_state == "circuit_open" else "closed"},
+                  "memory_blocked": cam_state == "waiting_memory", "memory": None,
+                  "health_file": str(e.dir / "camA.health.json"), "status_file": str(e.dir / "camA.status.json")}}
+    rs.write_json_atomic(e.state, {"session": e.session, "detector_pid": PID_MAIN, "phase": "running", "seq": e.seq,
+                                   "updated_at": "2026-11-21T00:00:00Z", "workers": w, "camera_restart": True})
+
+
+def test_respawned_worker_does_not_inherit_previous_worker_heartbeat(tmp_path):
+    e = Env(tmp_path)
+    _manifest_rec(e, "running", True, PID_A)
+    e.health(pid=PID_A)
+    r = e.ev(20.0)
+    assert r["cameras"]["camA"]["health"] == HEALTHY and r["cameras"]["camA"]["last_heartbeat_at"]
+    _manifest_rec(e, "backoff", False, PID_A, exitcode=1, reason="exit_1")         # işçi öldü, kamera bekliyor
+    r = e.ev(21.0)
+    c = r["cameras"]["camA"]
+    assert c["state"] == "restarting" and c["health"] == RESTARTING and c["severity"] == "degraded"
+    assert r["action"] is None                                                       # tüm dedektör yeniden başlatılmaz
+    _manifest_rec(e, "running", True, PID_A2, restarts=1)                           # yeni işçi, yeni PID
+    r = e.ev(23.0)                                     # eski işçinin taze görünen health.json'u (PID_A) KABUL EDİLMEZ
+    c = r["cameras"]["camA"]
+    assert c["state"] == "starting" and c["health"] == STARTING and c["last_heartbeat_at"] is None
+    assert c["recovery"]["restarts"] == 1
+    r = e.ev(40.0)                                     # kamera başlangıç toleransı (10 sn) bitti, yeni işçi hâlâ sessiz
+    assert r["cameras"]["camA"]["state"] == "no_health" and r["cameras"]["camA"]["health"] == UNKNOWN
+    e.health(pid=PID_A2, bump=1)
+    r = e.ev(41.0)
+    assert r["cameras"]["camA"]["health"] == HEALTHY and r["state"] == "ok"
+
+
+def test_status_written_by_previous_worker_is_not_reused_after_respawn(tmp_path):
+    e = Env(tmp_path)
+    _manifest_rec(e, "running", True, PID_A)
+    e.health(pid=PID_A)
+    e.status(state="backoff", mtime=time.time())
+    assert e.ev(20.0)["cameras"]["camA"]["delivery"]["state"] == "backoff"
+    e.status(state="backoff", mtime=time.time() - 30)                               # eski işçinin son yazımı
+    _manifest_rec(e, "running", True, PID_A2, restarts=1)
+    e.health(pid=PID_A2, bump=2)
+    assert e.ev(21.0)["cameras"]["camA"]["delivery"]["state"] == "unknown"
+    e.status(state="ok", mtime=time.time() + 1)                                     # yeni işçinin yazımı
+    assert e.ev(22.0)["cameras"]["camA"]["delivery"]["state"] == "ok"
+
+
+def test_camera_circuit_open_and_failed_are_critical_but_never_restart_detector(tmp_path):
+    e = Env(tmp_path)
+    _manifest_rec(e, "circuit_open", False, PID_A, exitcode=1, restarts=3)
+    r = e.ev(20.0)
+    assert r["cameras"]["camA"]["health"] == RESTARTING and r["cameras"]["camA"]["severity"] == "critical"
+    assert r["state"] == "critical" and r["action"] is None
+    _manifest_rec(e, "failed", False, PID_A, exitcode=1, restarts=3, reason="restart_storm")
+    r = e.ev(21.0)
+    assert r["cameras"]["camA"]["state"] == "failed" and r["cameras"]["camA"]["health"] == FATAL
+    assert r["cameras"]["camA"]["reason"] == "restart_storm" and r["action"] is None
+
+
+def test_memory_blocked_camera_is_visible(tmp_path):
+    e = Env(tmp_path)
+    _manifest_rec(e, "waiting_memory", False, PID_A, exitcode=6, restarts=0)
+    c = e.ev(20.0)["cameras"]["camA"]
+    assert c["health"] == RESTARTING and c["recovery"]["memory_blocked"] is True and c["reason"] == "waiting_memory"
+
+
+@pytest.mark.parametrize("cam,label", [
+    ({"state": "ok", "severity": "ok"}, HEALTHY),
+    ({"state": "ok", "severity": "degraded"}, H_DEGRADED),
+    ({"state": "stalled", "severity": "degraded"}, H_DEGRADED),
+    ({"state": "camera_unavailable", "severity": "critical"}, DISCONNECTED),
+    ({"state": "starting"}, STARTING), ({"state": "waiting_first_frame"}, STARTING),
+    ({"state": "restarting"}, RESTARTING), ({"state": "dead"}, RESTARTING),
+    ({"state": "hung"}, RESTARTING), ({"state": "unresponsive"}, RESTARTING),
+    ({"state": "failed"}, FATAL), ({"state": "ended"}, STOPPED), ({"state": "stopped"}, STOPPED),
+    ({"state": "no_health"}, UNKNOWN), ({"state": "unknown"}, UNKNOWN), ({}, UNKNOWN),
+])
+def test_camera_health_label_semantics(cam, label):
+    assert camera_health(cam) == label
+
+
+def test_hang_without_auto_restart_is_degraded_not_restarting():
+    assert camera_health({"state": "hung"}, restart_on_hang=False) == H_DEGRADED
+
+
+def _ev(*labels, ml="running"):
+    return {"main_loop": {"state": ml}, "cameras": {f"c{i}": {"health": x} for i, x in enumerate(labels)}}
+
+
+@pytest.mark.parametrize("sup,ev,label", [
+    ("fatal", None, FATAL), ("circuit_open", None, RESTARTING), ("backoff", None, RESTARTING),
+    ("waiting_memory", None, RESTARTING), ("restarting", _ev(HEALTHY), RESTARTING), ("stopped", None, STOPPED),
+    ("completed", None, STOPPED), ("starting", None, STARTING),
+    ("running", _ev(HEALTHY, HEALTHY), HEALTHY),
+    ("running", _ev(HEALTHY, RESTARTING), H_DEGRADED),                   # bir kamera toparlanıyor, diğeri sağlıklı
+    ("running", _ev(HEALTHY, FATAL), H_DEGRADED),
+    ("running", _ev(DISCONNECTED, DISCONNECTED), DISCONNECTED),
+    ("running", _ev(FATAL, FATAL), FATAL),
+    ("running", _ev(STARTING, STARTING), STARTING),
+    ("running", _ev(HEALTHY, UNKNOWN), H_DEGRADED),
+    ("running", _ev(ml="unknown"), UNKNOWN),                              # doğrulanamayan durum asla healthy değil
+    ("running", _ev(HEALTHY, ml="unresponsive"), RESTARTING),
+    ("running", _ev(), UNKNOWN),
+])
+def test_overall_health_semantics(sup, ev, label):
+    assert overall_health(sup, ev)[0] == label
+
+
+def test_overall_health_transitions_through_camera_restart(tmp_path):
+    """Geçiş: healthy -> degraded (bir kamera restarting) -> healthy; dedektör düzeyinde hiç 'restarting' olmaz."""
+    e = Env(tmp_path, cams=("camA", "camB"))
+    seq = []
+    e.manifest()
+    e.health("camA")
+    e.health("camB", pid=PID_B)
+    seq.append(overall_health("running", e.ev(20.0))[0])
+    _manifest_rec(e, "backoff", False, PID_A, exitcode=1)                # camB manifest'ten düştü: ayrı yaz
+    m = rs.read_json(e.state)
+    m["workers"]["camB"] = {"pid": PID_B, "alive": True, "exitcode": None,
+                            "health_file": str(tmp_path / "camB.health.json"),
+                            "status_file": str(tmp_path / "camB.status.json")}
+    rs.write_json_atomic(e.state, m)
+    e.health("camB", pid=PID_B, bump=1)
+    seq.append(overall_health("running", e.ev(21.0))[0])
+    m["workers"]["camA"].update(pid=PID_A2, alive=True, exitcode=None, state="running", restarts=1)
+    m["seq"] += 1
+    rs.write_json_atomic(e.state, m)
+    e.health("camA", pid=PID_A2, bump=2)
+    e.health("camB", pid=PID_B, bump=3)
+    seq.append(overall_health("running", e.ev(22.0))[0])
+    assert seq == [HEALTHY, H_DEGRADED, HEALTHY]

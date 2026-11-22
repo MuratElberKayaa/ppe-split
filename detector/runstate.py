@@ -14,12 +14,16 @@ aynen sürer):
   PPE_SUPERVISOR_SESSION  rastgele oturum kimliği (manifest bu oturuma bağlanır; eski oturum dosyası kabul edilmez)
   PPE_RUN_STATE_FILE      manifest yolu
   PPE_STOP_FILE           durdurma isteği dosyası
-  PPE_SUPERVISOR_JOB      "1": Windows'ta süreç supervisor'ın Job Object'ine alınana kadar alt süreç açma"""
+  PPE_SUPERVISOR_JOB      "1": Windows'ta süreç supervisor'ın Job Object'ine alınana kadar alt süreç açma
+  PPE_CAMERA_RESTART      "1": FAZ 05-B kamera bazlı kurtarma (camwatch.py); "0"/yok: FAZ 05 fail-fast"""
 import json
 import os
+import random
 import sys
 import threading
 import time
+from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 
 SCHEMA = 1
@@ -33,9 +37,10 @@ EXIT_OUTBOX = 4           # outbox bozuk / açılamıyor (docs/OUTBOX.md kurtarm
 EXIT_CONFLICT = 5         # aynı outbox/kamera başka bir dedektör örneğinde (ikinci örnek)
 EXIT_RESOURCE = 6         # bellek yetersiz
 EXIT_WORKER_FAILED = 7    # supervisor modu: bir kamera süreci çöktü, diğerleri kontrollü durduruldu
+EXIT_LOCK = 8             # FAZ 05-B: makine düzeyi kamera kilidi klasörü kullanılamıyor (fail-closed)
 
 FATAL_CODES = {EXIT_CONFIG: "config_invalid", EXIT_MODEL: "model_unavailable", EXIT_OUTBOX: "outbox_unavailable",
-               EXIT_CONFLICT: "instance_conflict"}
+               EXIT_CONFLICT: "instance_conflict", EXIT_LOCK: "camera_lock_unavailable"}
 # Windows NTSTATUS (Popen.returncode işaretsiz 32 bit gelir). Bellek tükenmesi 'resource', diğerleri 'crash'.
 NT_RESOURCE = {0xC0000017: "nt_no_memory", 0xC000012D: "nt_commitment_limit"}
 NT_CRASH = {0xC0000005: "nt_access_violation", 0xC0000409: "nt_stack_buffer_overrun", 0xC00000FD: "nt_stack_overflow",
@@ -72,7 +77,7 @@ def aggregate_exit(worker_codes: dict, failfast: int | None = None) -> int:
     if failfast is not None:
         return failfast
     codes = [c for c in worker_codes.values() if c is not None]
-    for c in (EXIT_CONFLICT, EXIT_OUTBOX, EXIT_MODEL, EXIT_CONFIG, EXIT_RESOURCE):
+    for c in (EXIT_CONFLICT, EXIT_LOCK, EXIT_OUTBOX, EXIT_MODEL, EXIT_CONFIG, EXIT_RESOURCE):
         if c in codes:
             return c
     if any(c != 0 for c in codes):
@@ -86,6 +91,65 @@ def model_error_code(model_path: str, exc: BaseException) -> int:
     if isinstance(exc, MemoryError) or "out of memory" in text or "not enough memory" in text:
         return EXIT_RESOURCE
     return EXIT_MODEL
+
+
+# ---------------------------------------------------------------- yeniden başlatma politikası
+@dataclass
+class Decision:
+    action: str            # restart | open | fatal
+    delay: float | None
+    reason: str
+
+
+class RestartPolicy:
+    """Saf karar mantığı (saat dışarıdan verilir; testte sahte saat). Başarısızlık türleri: crash, resource, hang
+    (yeniden başlatılabilir) ve fatal (asla otomatik yeniden başlatılmaz). FAZ 05: supervisor (tüm dedektör);
+    FAZ 05-B: aynı sınıf kamera başına da kullanılır (camwatch.CameraRecovery). cfg yalnız şu alanları taşımalıdır:
+    backoff_base_sec, backoff_max_sec, backoff_factor, backoff_jitter, stable_sec, breaker_failures,
+    breaker_window_sec, breaker_cooldown_sec, breaker_max_trips, resource_backoff_min_sec."""
+
+    def __init__(self, cfg, rng=None):
+        self.cfg, self.rng = cfg, rng or random.Random()
+        self.recent: deque = deque()
+        self.consecutive = self.trips = self.total_failures = 0
+        self.half_open = False
+
+    def mark_stable(self) -> None:
+        self.recent.clear()
+        self.consecutive = self.trips = 0
+        self.half_open = False
+
+    def backoff(self, n: int) -> float:
+        c = self.cfg
+        base = min(c.backoff_max_sec, c.backoff_base_sec * c.backoff_factor ** max(0, n - 1))
+        return round(base * self.rng.uniform(1 - c.backoff_jitter, 1 + c.backoff_jitter), 2)
+
+    def on_failure(self, now: float, kind: str, uptime: float, reason: str) -> Decision:
+        c = self.cfg
+        if kind == "fatal":
+            return Decision("fatal", None, reason)
+        if uptime >= c.stable_sec:                      # uzun ve sağlıklı çalışmış oturum: geçmiş temizlenir
+            self.mark_stable()
+        self.total_failures += 1
+        self.consecutive += 1
+        self.recent.append(now)
+        while self.recent and now - self.recent[0] > c.breaker_window_sec:
+            self.recent.popleft()
+        if self.half_open or len(self.recent) >= c.breaker_failures:
+            self.trips += 1
+            self.recent.clear()
+            if self.trips > c.breaker_max_trips:
+                return Decision("fatal", None, "restart_storm")
+            self.half_open = True                       # cooldown sonrası tek deneme; çökerse hemen yeniden açılır
+            return Decision("open", c.breaker_cooldown_sec, reason)
+        delay = self.backoff(self.consecutive)
+        if kind == "resource":
+            delay = max(delay, c.resource_backoff_min_sec)
+        return Decision("restart", delay, reason)
+
+    def snapshot(self) -> dict:
+        return {"consecutive_failures": self.consecutive, "failures_in_window": len(self.recent),
+                "trips": self.trips, "half_open": self.half_open, "total_failures": self.total_failures}
 
 
 # ---------------------------------------------------------------- ortam

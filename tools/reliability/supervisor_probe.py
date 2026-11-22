@@ -5,9 +5,12 @@ dışarıdan psutil ile örnekler:
   steady   : normal çalışmada supervisor RSS / tanıtıcı / thread
   restarts : N ardışık çökme + yeniden başlatmada supervisor büyümesi ve her oturumun artık süreç bırakmaması
   release  : büyük bellekli (ballast) oturum çöktükten sonra belleğin işletim sistemine geri dönmesi
-Geçici klasörler kullanılır; üretim .env okunmaz (DETECTOR_ENV_FILE=none, izolasyon denetimi).
+  camera_restart (FAZ 05-B, --camera-restarts N): kamera bazlı ve tüm-dedektör yeniden başlatmanın karşılaştırması
+Geçici klasörler kullanılır; üretim .env okunmaz (DETECTOR_ENV_FILE=none, izolasyon denetimi); kamera kilitleri
+geçici klasörde (PPE_CAMERA_LOCK_DIR).
 
-    python tools/reliability/supervisor_probe.py [--restarts 150] [--ballast-mb 200] [--out sonuc.json]"""
+    python tools/reliability/supervisor_probe.py [--restarts 150] [--ballast-mb 200] [--out sonuc.json]
+    python tools/reliability/supervisor_probe.py --only-camera --camera-restarts 40 --worker-mb 100"""
 import argparse
 import json
 import os
@@ -167,15 +170,101 @@ def release(ballast_mb: int) -> dict:
             "detector_tree_rss_during_mb": tree_during, "detector_tree_rss_after_restart_mb": tree_after}
 
 
+def _runs(flags: list[bool], dt: float) -> list[float]:
+    """Ardışık False örnek dizilerinin süreleri (sn)."""
+    out, cur = [], 0
+    for ok in flags:
+        if ok:
+            if cur:
+                out.append(round(cur * dt, 2))
+            cur = 0
+        else:
+            cur += 1
+    return out
+
+
+def camera_restart(n: int, worker_mb: int, per_camera: bool) -> dict:
+    """FAZ 05-B: 2 kamera (işçi başına worker_mb sahte model belleği); camA her başlatmada 2 sn sonra çöker.
+    per_camera=True: yalnız camA yeniden başlar; False: FAZ 05 fail-fast (tüm dedektör). Ölçülen: camB kesintisi,
+    camA toparlanma süresi, dedektör ağacı RSS (tepe dahil), supervisor RSS büyümesi, kullanılabilir RAM."""
+    dt = 0.1
+    with tempfile.TemporaryDirectory(prefix="supprobe-") as t:
+        tmp = Path(t)
+        env_extra = {"CAMERA_RECOVERY_BACKOFF_BASE_SEC": "0.3", "CAMERA_RECOVERY_BACKOFF_MAX_SEC": "0.3",
+                     "CAMERA_RECOVERY_BACKOFF_JITTER": "0", "CAMERA_RECOVERY_BREAKER_FAILURES": "100000",
+                     "CAMERA_RECOVERY_SYSTEMIC_FAILURES": "0", "CAMERA_RECOVERY_MIN_AVAILABLE_MB": "0",
+                     "PPE_CAMERA_LOCK_DIR": str(tmp / "camlocks")}
+        os.environ.update(env_extra)
+        try:
+            p = _start(tmp, [{"watch": "real", "cams": ["camA", "camB"], "worker_mem_mb": worker_mb,
+                              "workers": {"camA": [{"worker_exit_after": 2.0}]}}],
+                       ["--camera-restart", "1" if per_camera else "0", "--breaker-failures", "100000",
+                        "--backoff-base-sec", "0.3", "--backoff-max-sec", "0.3", "--backoff-jitter", "0",
+                        "--startup-grace-sec", "1.5", "--status-every-sec", "0.1", "--poll-sec", "0.05"])
+        finally:
+            for k in env_extra:
+                os.environ.pop(k, None)
+        sp = _supervisor_proc(p.pid)
+        sup0 = None
+        a_ok, b_ok, b_pids, tree, avail = [], [], set(), [], []
+        t0 = time.monotonic()
+        count = 0
+        while time.monotonic() - t0 < 20 * 60:
+            st = _status(tmp)
+            cams = st.get("cameras") or {}
+            a, b = cams.get("camA") or {}, cams.get("camB") or {}
+            if b.get("health") == "healthy" and sup0 is None:
+                sup0 = _sample(sp)                      # ilk sağlıklı an: ölçüm başlar
+            if sup0 is not None:
+                a_ok.append(a.get("health") == "healthy")
+                b_ok.append(b.get("health") == "healthy")
+                if b.get("pid"):
+                    b_pids.add(b["pid"])
+                tree.append(_tree_rss_mb(sp))
+                avail.append(psutil.virtual_memory().available >> 20)
+            count = ((a.get("recovery") or {}).get("restarts") or 0) if per_camera else \
+                ((st.get("detector") or {}).get("restarts") or 0)
+            if count >= n:
+                break
+            time.sleep(dt)
+        sup1 = _sample(sp)
+        _stop(tmp, p)
+    a_down = _runs(a_ok, dt)
+    return {"mode": "per_camera" if per_camera else "whole_detector", "camA_restarts": count,
+            "worker_ballast_mb": worker_mb, "samples": len(b_ok),
+            "camB_unhealthy_fraction": round(1 - sum(b_ok) / max(1, len(b_ok)), 3),
+            "camB_distinct_pids": len(b_pids), "camB_outages_sec": _runs(b_ok, dt)[:20],
+            "camA_outage_median_sec": statistics.median(a_down) if a_down else None,
+            "tree_rss_median_mb": statistics.median(tree) if tree else None, "tree_rss_max_mb": max(tree or [0]),
+            "available_min_mb": min(avail or [0]), "supervisor_rss_start_mb": (sup0 or {}).get("rss_mb"),
+            "supervisor_rss_end_mb": sup1["rss_mb"], "supervisor_handles_start": (sup0 or {}).get("handles"),
+            "supervisor_handles_end": sup1["handles"]}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--steady-sec", type=float, default=30)
     ap.add_argument("--restarts", type=int, default=150)
     ap.add_argument("--ballast-mb", type=int, default=200)
+    ap.add_argument("--camera-restarts", type=int, default=0, help="FAZ 05-B karşılaştırması (0 = atla)")
+    ap.add_argument("--worker-mb", type=int, default=100)
+    ap.add_argument("--only-camera", action="store_true", help="yalnız FAZ 05-B karşılaştırması")
     ap.add_argument("--out", default=None)
     a = ap.parse_args()
     res = {"python": sys.version.split()[0], "platform": sys.platform,
            "available_mb_at_start": psutil.virtual_memory().available >> 20}
+    if a.camera_restarts > 0:
+        need = 2 * a.worker_mb + 400
+        if (psutil.virtual_memory().available >> 20) < need:
+            res["camera_restart"] = {"skipped": f"kullanılabilir bellek < {need} MB"}
+        else:
+            res["camera_restart"] = [camera_restart(a.camera_restarts, a.worker_mb, True),
+                                     camera_restart(a.camera_restarts, a.worker_mb, False)]
+    if a.only_camera:
+        print(json.dumps(res, ensure_ascii=False, indent=1))
+        if a.out:
+            Path(a.out).write_text(json.dumps(res, ensure_ascii=False, indent=1), encoding="utf-8")
+        return
     res["steady"] = steady(a.steady_sec)
     res["restarts"] = restarts(a.restarts)
     if a.ballast_mb > 0:

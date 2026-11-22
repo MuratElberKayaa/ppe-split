@@ -40,6 +40,8 @@ import cv2
 import torch
 from ultralytics import YOLO
 
+import camlock
+import camwatch
 import detector_env
 import outbox as outbox_mod
 import ppe_core as core
@@ -408,6 +410,17 @@ def stream_worker(cid, name, source, delay, stop):
         return
     if os.getenv("VERBOSE", "0") != "1":         # "Waiting for stream" gibi zararsız uyarıları gizle
         logging.getLogger("ultralytics").setLevel(logging.ERROR)
+    # FAZ 05-B: makine düzeyi kamera kilidi — outbox, sağlık dosyası ve model AÇILMADAN önce. Kilit bu süreç
+    # yaşadıkça tutulur (yetim kalsa bile); süreç nasıl biterse bitsin OS bırakır. Çakışma -> kod 5 (fatal).
+    cam_lock = camlock.acquire_for_worker(cid, source, DASHBOARD_URL)
+    try:
+        _stream_worker_locked(cid, name, source, stop)
+    finally:                                     # gönderici kapandıktan SONRA (iç finally) bırakılır
+        if cam_lock is not None:
+            cam_lock.release()
+
+
+def _stream_worker_locked(cid, name, source, stop):
     tel = telemetry.for_camera(cid, device=DEVICE)
     tel.set_output(outbox_mod.path_for(cid).with_suffix(".health.json"))   # gizli bilgi/görüntü içermez
     tel.start_flusher()                          # kare gelmese de (donmuş akış) sağlık dosyası güncellenir
@@ -507,6 +520,11 @@ def main():
           f"Kaynak sayısı: {len(sources)}", flush=True)
     for cid, name, src in sources:
         print(f"  {cid}: {name}  <-  {protocol.redact_source(src)}", flush=True)
+    dups = camlock.duplicate_sources(sources) if camlock.enabled() else []
+    if dups:                                     # FAZ 05-B: aynı fiziksel kaynak iki kimlikle = mükerrer incident
+        print("HATA: kaynak yapılandırması geçersiz: aynı kamera kaynağı birden fazla kimlikle verilmiş ("
+              + ", ".join(f"{a} = {b}" for a, b in dups) + "); her kamerayı bir kez tanımlayın.", flush=True)
+        return runstate.EXIT_CONFIG
     if not runstate.wait_for_job():              # FAZ 05: yalnız supervisor altında (Windows Job Object ataması)
         print("UYARI: supervisor Job Object ataması doğrulanamadı; devam ediliyor.", flush=True)
     lock = _instance_lock()
@@ -519,22 +537,29 @@ def main():
         ctx = mp.get_context("spawn")
         stop = ctx.Event()                       # kontrollü kapanış: süreçler run'ı 'interrupted' bitirip boşaltır
         stagger = float(os.getenv("START_DELAY", 2.0))   # GPU/model yükleri aynı anda başlamasın
-        procs = {}
-        for i, (cid, name, src) in enumerate(sources):
-            p = ctx.Process(target=stream_worker, args=(cid, name, src, i * stagger, stop), daemon=True)
+        by_id = {cid: (name, src) for cid, name, src in sources}
+
+        def spawn(cid, delay=0.0):
+            p = ctx.Process(target=stream_worker, args=(cid, by_id[cid][0], by_id[cid][1], delay, stop), daemon=True)
             p.start()
-            procs[cid] = p
+            return p
+        procs = {cid: spawn(cid, i * stagger) for i, (cid, _name, _src) in enumerate(sources)}
         state = runstate.RunStateWriter.from_env(outbox_mod.default_dir().resolve())
-        return _watch(procs, stop, state, runstate.supervised())
+        recovery = None
+        if camwatch.camera_restart_enabled():    # FAZ 05-B: yalnız supervisor altında ve açıkça istendiğinde
+            import procutil
+            recovery = camwatch.CameraRecovery.from_env(mem_probe=procutil.available_memory_bytes)
+        return _watch(procs, stop, state, runstate.supervised(), respawn=spawn if recovery else None,
+                      recovery=recovery)
     finally:
         if lock is not True:
             lock.release()
 
 
 def _instance_lock():
-    """FAZ 05: aynı OUTBOX_DIR'i kullanan ikinci dedektör ana süreci reddedilir. Kamera başına outbox kilidi aynı
-    kamerayı zaten korur; bu kilit OUTBOX_ENABLED=0 iken ve kimliği değişmiş kamera için de çift işlemeyi önler.
-    Farklı OUTBOX_DIR'li izole test dedektörleri etkilenmez. DETECTOR_INSTANCE_LOCK=0 kapatır.
+    """FAZ 05: aynı OUTBOX_DIR'i kullanan ikinci dedektör ana süreci reddedilir. Farklı OUTBOX_DIR ile aynı kameranın
+    çift işlenmesini bu kilit DEĞİL, işçi süreçteki makine düzeyi kamera kilidi engeller (FAZ 05-B, camlock.py).
+    DETECTOR_INSTANCE_LOCK=0 kapatır.
     Döner: tutulan kilit, kapalıysa True, başka süreç tutuyorsa None."""
     if os.getenv("DETECTOR_INSTANCE_LOCK", "1") == "0":
         return True
@@ -551,74 +576,18 @@ def _worker_files(cid) -> dict:
     return {"health_file": str(p.with_suffix(".health.json")), "status_file": str(p.with_suffix(".status.json"))}
 
 
-def _write_state(state, procs, files, phase):
-    if state is None:
-        return
-    workers = {}
-    for cid, p in procs.items():
-        alive = p.is_alive()
-        workers[cid] = {"pid": p.pid, "alive": alive, "exitcode": None if alive else p.exitcode, **files[cid]}
-    state.write(workers, phase)
-
-
-def _shutdown(procs, stop):
-    stop.set()
-    deadline = time.time() + DRAIN_TIMEOUT + SEND_TIMEOUT + 5
-    for p in procs.values():
-        p.join(max(0.0, deadline - time.time()))
-
-
-def _watch(procs, stop, state=None, supervised=False, sleep=time.sleep) -> int:
-    """Ana süreç döngüsü. Doğrudan çalıştırmada (supervisor yok) davranış öncekiyle aynıdır: biten kamera süreci
-    loglanır, diğerleri sürer; Ctrl+C kontrollü kapanış. Supervisor altında ek olarak (FAZ 05):
-      - ~1 sn'de bir manifest (ana döngü kalp atışı; kamera PID'leri ve sağlık dosyası yolları),
-      - durdurma isteği dosyası -> Ctrl+C ile AYNI kapanış yolu (run 'interrupted', outbox boşaltılır),
-      - fail-fast: kamera süreci çöker veya bellek yetersizliğinden ölürse diğerleri kontrollü durdurulur ve
-        yeniden başlatılabilir kodla çıkılır (supervisor tüm dedektörü temiz başlatır). Fatal nedenli (model yok,
-        outbox bozuk/kilitli) kamera çıkışında diğer kameralar sürer; kamera supervisor durumunda 'failed' görünür.
+def _watch(procs, stop, state=None, supervised=False, sleep=time.sleep, respawn=None, recovery=None,
+           clock=time.monotonic) -> int:
+    """Ana süreç döngüsü — uygulama camwatch.watch'ta (torch'suz; test dublörü de aynı kodu çalıştırır).
+    Doğrudan çalıştırmada (supervisor yok) davranış öncekiyle aynıdır: biten kamera süreci loglanır, diğerleri sürer;
+    Ctrl+C kontrollü kapanış. Supervisor altında (FAZ 05): manifest (kalp atışı), durdurma isteği (Ctrl+C ile aynı
+    yol), fatal nedenli kamera çıkışında diğerleri sürer. Kamera çökmesinde: recovery verilmişse (FAZ 05-B,
+    PPE_CAMERA_RESTART=1) yalnız o kamera yeniden başlatılır; verilmemişse fail-fast (tüm dedektör).
     Döner: süreç çıkış kodu (runstate.EXIT_*; kullanıcı/supervisor durdurması 0)."""
-    reported, failfast, requested = {}, None, False
-    stop_path = runstate.stop_file()
     files = {cid: _worker_files(cid) for cid in procs} if state is not None else {}
-    try:
-        while any(p.is_alive() for p in procs.values()):
-            for cid, p in procs.items():
-                if not p.is_alive() and cid not in reported:
-                    reported[cid] = p.exitcode
-                    print(f"[{cid}] süreç sona erdi (çıkış kodu {p.exitcode})", flush=True)
-                    cls, why = runstate.classify_exit(p.exitcode)
-                    if supervised and failfast is None and cls in ("crash", "resource"):
-                        failfast = runstate.EXIT_RESOURCE if cls == "resource" else runstate.EXIT_WORKER_FAILED
-                        print(f"[{cid}] supervisor modu: kamera süreci beklenmedik biçimde kapandı ({why}); diğer "
-                              f"kameralar kontrollü durdurulup dedektör yeniden başlatılacak", flush=True)
-            if runstate.stop_requested(stop_path):
-                requested = True
-                print(f"Durdurma isteği alındı (supervisor); bekleyen olaylar en fazla {DRAIN_TIMEOUT:.0f} sn "
-                      f"gönderilmeye çalışılır", flush=True)
-            if requested or failfast is not None:
-                _write_state(state, procs, files, "stopping")
-                _shutdown(procs, stop)
-                break
-            _write_state(state, procs, files, "running")
-            sleep(1)
-    except KeyboardInterrupt:
-        requested = True
-        print(f"Durduruluyor… (bekleyen olaylar en fazla {DRAIN_TIMEOUT:.0f} sn gönderilmeye çalışılır)", flush=True)
-        _write_state(state, procs, files, "stopping")
-        _shutdown(procs, stop)
-    finally:
-        for cid, p in procs.items():
-            if p.is_alive():
-                print(f"[{cid}] süreç zamanında kapanmadı; zorla sonlandırılıyor (bellekteki olaylar kaybolabilir)",
-                      flush=True)
-                p.terminate()
-    for cid, p in procs.items():
-        if cid not in reported:
-            if p.exitcode is None:
-                p.join(5)
-            reported[cid] = p.exitcode
-    _write_state(state, procs, files, "exited")
-    return runstate.EXIT_OK if requested else runstate.aggregate_exit(reported, failfast)
+    return camwatch.watch(procs, stop, state, supervised, files=files, sleep=sleep, clock=clock,
+                          drain_timeout=DRAIN_TIMEOUT, shutdown_timeout=DRAIN_TIMEOUT + SEND_TIMEOUT + 5,
+                          respawn=respawn, recovery=recovery)
 
 
 if __name__ == "__main__":
