@@ -31,6 +31,7 @@ import threading
 import time
 from pathlib import Path
 
+import perfstats
 import protocol
 
 SCHEMA_VERSION = 1
@@ -271,12 +272,13 @@ class Outbox:
         """FIFO baş: tek rapor VEYA ardışık olaylar (rapora kadar). Rapor, kendinden önceki tüm satırlar
         teslim/ölü/karantina olmadan başa gelemez (bariyer)."""
         with self.lock:
-            cur = self.db.execute("SELECT seq, kind, event_type, msg_id, run_id, body, bytes, sha256, attempts "
-                                  "FROM outbox WHERE state = 'pending' ORDER BY seq LIMIT ?", (max(1, batch_max),))
+            cur = self.db.execute("SELECT seq, kind, event_type, msg_id, run_id, body, bytes, sha256, attempts, "
+                                  "created_at FROM outbox WHERE state = 'pending' ORDER BY seq LIMIT ?",
+                                  (max(1, batch_max),))
             out, total = [], 0
-            for seq, kind, et, mid, run_id, body, size, sha, attempts in cur.fetchall():
+            for seq, kind, et, mid, run_id, body, size, sha, attempts, created in cur.fetchall():
                 row = {"seq": seq, "kind": kind, "event_type": et, "msg_id": mid, "run_id": run_id, "body": body,
-                       "bytes": size, "sha256": sha, "attempts": attempts}
+                       "bytes": size, "sha256": sha, "attempts": attempts, "created_at": created}
                 if kind == "report":
                     return out or [row]
                 if out and total + size > batch_bytes:
@@ -447,6 +449,12 @@ class DurableSender(threading.Thread):
         self.status_path, self.status_every, self._status_at = status_path, status_every, 0.0
         self._last_log = {}
         self._ops, self._ops_at, self._warned = None, 0.0, set()
+        # FAZ 07-A teslim gecikmesi (yalnız ölçüm; sınırlı pencereler). delivery_*: outbox'a yazılış (created_at) ->
+        # dashboard 2xx, AYNI host saatiyle (time.time); replay = bu süreç açılmadan önce yazılmış (kesinti dahil).
+        # persist: outbox yazımı; ack: olay/rapor POST gidiş-dönüş; frame_post: canlı kare POST gidiş-dönüş.
+        self.perf = {k: perfstats.Window(512) for k in ("persist_ms", "ack_ms", "frame_post_ms", "delivery_live_ms",
+                                                       "delivery_replay_ms")}
+        self.perf_counts = {"clock_anomalies": 0}
 
     def _set_token(self, token):
         if token:
@@ -489,10 +497,13 @@ class DurableSender(threading.Thread):
                                   f"kontrol edin.")
 
     def _persist_now(self, kind, item):
+        t0 = time.perf_counter()
         if kind == "report":
             self.outbox.put_report(item)
+            self.perf["persist_ms"].add((time.perf_counter() - t0) * 1e3)
             return
         dropped = self.outbox.put_events(item)
+        self.perf["persist_ms"].add((time.perf_counter() - t0) * 1e3)
         if dropped:
             self._rlog("full", f"[{self.cid}] UYARI: outbox dolu; {len(dropped)} 'ongoing' olayı kabul edilmedi "
                                f"(süren ihlalin tekrar bildirimi). start/end/rapor etkilenmez.")
@@ -583,9 +594,11 @@ class DurableSender(threading.Thread):
         payload.update(cam=self.cid, name=self.name, events=[])
         if isinstance(payload.get("meta"), dict):          # FAZ 9: dashboard'da kamera başına outbox durumu
             payload["meta"]["outbox"] = self.ops_compact()
+        t0 = time.perf_counter()
         status, _ = self._post("/ingest/frame", files={"frame": ("f.jpg", jpg, "image/jpeg")},
                                data={"payload": json.dumps(payload, ensure_ascii=False)})
         if status is not None and 200 <= status < 300:
+            self.perf["frame_post_ms"].add((time.perf_counter() - t0) * 1e3)
             self.counters["frames_sent"] += 1
         elif status in protocol.AUTH_STATUS:
             self._pause_auth(status)
@@ -607,15 +620,18 @@ class DurableSender(threading.Thread):
                 self._rlog(f"integrity:{rows[0]['run_id']}", f"[{self.cid}] UYARI: run {rows[0]['run_id']} raporu, "
                                                              f"{failed} olayı ölü/karantinada iken gönderiliyor "
                                                              f"(veri bütünlüğü eksik; outbox list-failed).")
+            t0 = time.perf_counter()
             status, ra = self._post("/ingest/report", data=rows[0]["body"].encode("utf-8"),
                                     headers={"Content-Type": "application/json"})
         else:
             body = ('{"cam":' + json.dumps(self.cid) + ',"name":' + json.dumps(self.name, ensure_ascii=False)
                     + ',"events":[' + ",".join(r["body"] for r in rows) + "]}")
+            t0 = time.perf_counter()
             status, ra = self._post("/ingest/events", data=body.encode("utf-8"),
                                     headers={"Content-Type": "application/json"})
         seqs = [r["seq"] for r in rows]
         if status is not None and 200 <= status < 300:
+            self._observe_delivery(rows, (time.perf_counter() - t0) * 1e3)
             self.outbox.mark_delivered(seqs)
             key = "reports_sent" if rows[0]["kind"] == "report" else "events_sent"
             self.counters[key] += len(rows)
@@ -662,12 +678,36 @@ class DurableSender(threading.Thread):
                            f"DURAKLATILDI; olaylar outbox'ta korunuyor. detector/.env ve kök .env INGEST_TOKEN aynı "
                            f"olmalı (detector/.env her {self.auth_retry:.0f} sn'de yeniden okunur).", 60)
 
+    def _observe_delivery(self, rows, ack_ms: float) -> None:
+        """FAZ 07-A: teslim edilen her mesajın outbox'ta bekleme + iletim süresi. created_at eksikse (eski satır
+        biçimi) örnek alınmaz; saat geri giderse örnek atılır ve sayılır (uydurma yok)."""
+        self.perf["ack_ms"].add(ack_ms)
+        now = time.time()
+        opened = getattr(self.outbox, "opened_at", None)
+        for r in rows:
+            created = r.get("created_at")
+            if not isinstance(created, (int, float)):
+                continue
+            d = (now - created) * 1e3
+            if d < 0:
+                self.perf_counts["clock_anomalies"] += 1
+                continue
+            live = opened is None or created >= opened
+            self.perf["delivery_live_ms" if live else "delivery_replay_ms"].add(d)
+
+    def latency_stats(self) -> dict:
+        out = {k: w.summary() for k, w in self.perf.items()}
+        out.update(self.perf_counts)
+        out["clock"] = "host_wall_clock_same_machine"
+        return out
+
     # ------------------------------------------------ durum
     def snapshot_stats(self) -> dict:
         if getattr(self, "_final", None) is not None:
             return self._final
         m = {**self.outbox.metrics(), **self.counters, "state": self.state, "memory_fallback": len(self.unpersisted)}
         m["warnings"] = outbox_warnings(m)
+        m["latency"] = self.latency_stats()
         return m
 
     def ops_compact(self, every: float = 2.0) -> dict:

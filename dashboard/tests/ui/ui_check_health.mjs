@@ -141,6 +141,14 @@ await check("Ayrıntılar: son sinyal, son işleme, yeniden başlatma, devre kes
   assert(t.rst.includes("3 kez") && t.rst.includes("Devre kesiciAçık") && /Sonraki deneme\d+ sn içinde/.test(t.rst), t.rst);
   assert(t.unk.includes("Veri yok") && t.unk.includes("Son kayıt"), t.unk);
 });
+await check("Analiz hızı (07-A): ölçüm niteliği, tahmini birikme, TEST VERİSİ etiketi; bağlantı yokken 'Ölçüm yok'", async () => {
+  const t = await ev(`const card = id => document.querySelector('#hlList .hl-card[data-camera="' + id + '"]');
+    return { ok: card("cam_ok").querySelector("dl").textContent, disc: card("cam_disc").querySelector("dl").textContent,
+             unk: card("cam_unk").querySelector("dl").textContent };`);
+  assert(/Analiz hızı12\.4 kare\/sn \(gereken 12\.5\) · birikme 0\.3 sn \(tahmini\) · Ölçüldü \(\d+ sn önce\) · TEST VERİSİ/.test(t.ok), t.ok);
+  assert(t.disc.includes("Analiz hızıÖlçüm yok (görüntü işlenmiyor)"), t.disc);
+  assert(t.unk.includes("Analiz hızıÖlçüm yok") && !/kare\/sn/.test(t.unk), t.unk);
+});
 await check("Süreç gözetimi şeridi: güncel; admin teknik ayrıntıyı (oturum kimliği) görür", async () => {
   const s = await ev(`return { txt: document.getElementById("hlSup").textContent,
     tech: document.querySelectorAll("details.hl-tech").length };`);

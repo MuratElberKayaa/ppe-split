@@ -80,11 +80,13 @@ def supervisor_writer(stop: threading.Event):
 
 
 def _payload(cid, status, state, flags=()):
+    health = {"state": state, "flags": list(flags), "last_frame_age_sec": 0.2, "uptime_sec": 3500, "proc_fps": 12.0}
+    if state == "connected":                         # FAZ 07-A performans satırı (sentetik ölçüm olarak işaretli)
+        health.update(fps_window=12.4, expected_fps=12.5, lag_sec=0.3, lag_basis="nominal_fps_assumed",
+                      origin="synthetic")
     return {"cam": cid, "name": CAMS[cid], "meta": {
         "source": f"rtsp://admin:UiS3cret@10.9.9.9/{cid}", "source_kind": "rtsp", "fps": 25.0, "width": 1280,
-        "height": 720, "status": status, "error": None, "loop": 1, "proc_fps": 12.0,
-        "health": {"state": state, "flags": list(flags), "last_frame_age_sec": 0.2, "uptime_sec": 3500,
-                   "proc_fps": 12.0}},
+        "height": 720, "status": status, "error": None, "loop": 1, "proc_fps": 12.0, "health": health},
         "summary": {"t": 1.0, "people": 0, "ok": 0, "viol": 0, "analyzing": 0, "raw_helmets": 0, "raw_vests": 0},
         "people": [], "events": []}
 

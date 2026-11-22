@@ -160,7 +160,11 @@ OUTBOX_STATES = {"ok", "backoff", "paused_auth", "paused_incompatible"}
 OUTBOX_WARNINGS = {"high_watermark", "pending_age", "dead_letters", "quarantine", "disk_write_errors",
                    "disk_free_low", "memory_fallback", "delivery_paused", "messages_lost", "outbox_unreadable"}
 _NUM_HEALTH = ("uptime_sec", "proc_fps", "source_fps", "vid_stride", "lag_sec", "last_frame_age_sec", "frame_ms_p95",
-               "inference_ms_p95", "reconnects")
+               "inference_ms_p95", "reconnects", "fps_window", "expected_fps")
+# FAZ 07-A: gecikmenin dayanağı (dosya zaman çizelgesi = ölçülmüş; nominal FPS varsayımı = tahmini) ve ölçüm kaynağı
+# (sentetik/benchmark ölçümler üretimde ölçülmüş gibi gösterilmez)
+LAG_BASES = {"file_timeline", "synthetic_timeline", "nominal_fps_assumed"}
+ORIGINS = {"production", "benchmark", "synthetic"}
 _NUM_COVERAGE = ("visible", "decided", "analyzing", "stale_decision", "track_frames", "track_frames_unevaluated",
                  "track_frames_analyzing", "tracks_closed_never_evaluated", "never_evaluated_max_sec",
                  "open_unevaluated_long", "open_unevaluated_max_sec", "tracks_seen")
@@ -183,6 +187,8 @@ def sanitize_health(h) -> dict | None:
         return None
     out = {k: _num(h.get(k)) for k in _NUM_HEALTH}
     out["state"] = h.get("state") if h.get("state") in STATES else None
+    out["lag_basis"] = h.get("lag_basis") if h.get("lag_basis") in LAG_BASES else None
+    out["origin"] = h.get("origin") if h.get("origin") in ORIGINS else None
     out["flags"] = _vocab(h.get("flags"), FLAGS)
     cov = h.get("coverage") if isinstance(h.get("coverage"), dict) else {}
     out["coverage"] = {k: _num(cov.get(k)) for k in _NUM_COVERAGE}

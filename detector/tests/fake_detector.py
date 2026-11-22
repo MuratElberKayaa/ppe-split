@@ -148,6 +148,8 @@ def worker_real(cid: str, opts: dict, stop):
                                       status_path=ob_dir / f"{cid}.status.json", status_every=0.2,
                                       log=lambda m: None)
         sender.start()
+    if opts.get("perf"):                                        # FAZ 07-A: gerçek telemetri ile sentetik yük
+        return _perf_loop(cid, opts, stop, sender, lock, health, sd)
     t_start = last_frame = time.monotonic()
     state = "reconnecting" if mode == "disconnect" else "connected"
     while True:
@@ -167,6 +169,81 @@ def worker_real(cid: str, opts: dict, stop):
         last_frame = now
         runstate.write_json_atomic(health, _hdoc(cid, state, el, 0.0))
         time.sleep(0.1)
+
+
+def _perf_loop(cid, opts, stop, sender, lock, health, sd):
+    """FAZ 07-A Profil A: model YOK; GERÇEK telemetry.CameraTelemetry (+ varsa gerçek DurableSender) bilinen bir yükle
+    beslenir: kaynak 'fps' kare/sn üretir, işçi her 'stride'. kareyi işler, işleme 'infer_ms' sürer (uyku). İşleme
+    süresi kare aralığını aşarsa kare atlanmaz (stream_buffer gibi) -> gecikme birikir. Böylece ölçüm kodunun FPS /
+    gecikme / yüzdelik çıktısı bilinen doğruya karşı sınanır. Ölçümler origin=synthetic olarak işaretlenir."""
+    import random as _random
+
+    import numpy as np
+    import telemetry
+    p = opts["perf"]
+    src_fps, stride = float(p.get("fps", 10)), int(p.get("stride", 1))
+    infer_ms, jitter = float(p.get("infer_ms", 10)), float(p.get("jitter_ms", 0))
+    events_every = int(p.get("events_every", 0))
+    period = stride / src_fps
+    rng = _random.Random(p.get("seed", 7))
+    nrng = np.random.default_rng(p.get("seed", 7))
+    tel = telemetry.CameraTelemetry(cid, device="cpu", sample_resources=True)
+    tel.set_output(health)
+    tel.start_flusher()
+    run_id = str(uuid.uuid4())
+    tel.run_started(run_id, loop=1, source_kind="synthetic", fps=src_fps, width=128, height=72, vid_stride=stride)
+    tel.set_queue_mode("synthetic_paced", None)
+    emitted = open(sd / f"perf_emitted_{cid}_{os.getpid()}.txt", "a", encoding="utf-8")
+    t_start = due = time.monotonic()
+    idx = 0
+    pc = time.perf_counter
+    try:
+        while True:
+            _alive_budget()
+            if stop.is_set():
+                break
+            el = time.monotonic() - t_start
+            ex = opts.get("worker_exit_after")
+            if ex is not None and el >= ex:
+                emitted.close()
+                os._exit(int(opts.get("worker_exit_code", 1)))
+            due += period
+            w0 = pc()
+            wait = due - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)                                # kaynak bir sonraki kareyi henüz üretmedi
+            got = pc()
+            busy = max(0.0, infer_ms + (rng.uniform(-jitter, jitter) if jitter else 0.0))
+            time.sleep(busy / 1e3)                              # 'çıkarım'
+            inf_done = pc()
+            idx += 1
+            t = idx * period
+            events = []
+            if events_every and idx % events_every == 0:
+                events = [{"event_id": str(uuid.uuid4()), "run_id": run_id, "incident_id": str(uuid.uuid4()),
+                           "camera_id": cid, "type": "start", "t": round(t, 2), "pid": idx, "missing": ["helmet"]}]
+            img = nrng.integers(0, 255, (72, 128, 3), dtype=np.uint8)
+            tel.frame(t=t, frame=img, persons=[], statuses={}, stage_ms={}, events=events)
+            if events and sender is not None:
+                sender.submit(None, {}, events)
+                for e in events:
+                    emitted.write(e["event_id"] + "\n")
+                emitted.flush()
+            end = pc()
+            st = {"source_wait_ms": (got - w0) * 1e3, "inference_ms": (inf_done - got) * 1e3,
+                  "frame_ms": (end - w0) * 1e3, "submit_ms": (end - inf_done) * 1e3}
+            if events:
+                st["event_to_outbox_ms"] = (end - inf_done) * 1e3   # dedektörle aynı: çıkarım bitti -> outbox
+            tel.timings_add(st)
+    finally:
+        if stop.is_set():
+            tel.run_ended("interrupted")
+            if sender is not None:
+                sender.close(2.0)
+            if lock is not None:
+                lock.release()
+            emitted.close()
+    sys.exit(0)
 
 
 def main_real(opts, n, sd):

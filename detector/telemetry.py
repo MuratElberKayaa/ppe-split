@@ -13,14 +13,45 @@ Track sayısı benzersiz kişi sayısı DEĞİLDİR (ByteTrack aynı kişiye yen
 ANALIZ durumu uygun (COMPLIANT) sayılmaz; burada 'değerlendirilemeyen' olarak ayrı raporlanır."""
 import json
 import os
+import re
+import secrets
 import threading
 import time
 from collections import deque
 from pathlib import Path
 
+import perfstats
 import ppe_core as core
 
 GATE_REASONS = ("low_conf", "too_small", "edge")     # ppe_core.PPEMonitor güvenilirlik kapısının üç koşulu
+# FAZ 07-A performans ölçümü (yalnız ölçüm): kayan pencerede işlenen FPS, kare muhasebesi, kuyruk derinliği,
+# yeterli örnek şartlı yüzdelikler. Ölçüm kaynağı (origin) üretim verisinin test verisiyle karışmaması içindir.
+PERF_SCHEMA = "ppe.camera-perf/1"
+PERF_FPS_WINDOW_SEC = float(os.getenv("PERF_FPS_WINDOW_SEC", 10))
+PERF_ORIGINS = ("production", "benchmark", "synthetic")
+_PROFILE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,40}$")
+
+
+def perf_origin(environ=None) -> tuple[str, str | None]:
+    """(origin, profile): PPE_PERF_ORIGIN (production|benchmark|synthetic; tanımsız/geçersiz -> production) ve
+    PPE_BENCH_PROFILE (sabit sözlük kodu; aksi None). Benchmark profili verilmişse origin en az 'benchmark' olur."""
+    env = os.environ if environ is None else environ
+    origin = (env.get("PPE_PERF_ORIGIN") or "").strip().lower()
+    profile = (env.get("PPE_BENCH_PROFILE") or "").strip()
+    profile = profile if _PROFILE_RE.match(profile) else None
+    if origin not in PERF_ORIGINS:
+        origin = "benchmark" if profile else "production"
+    return origin, profile
+
+
+def loader_queue_depth(model) -> int | None:
+    """Ultralytics LoadStreams kuyruğundaki bekleyen kare sayısı (canlı akış). Dosya kaynağında kuyruk yoktur -> None.
+    Yalnız okuma (list uzunluğu); okuyucu thread'ine dokunulmaz."""
+    ds = getattr(getattr(model, "predictor", None), "dataset", None)
+    imgs = getattr(ds, "imgs", None)
+    if isinstance(imgs, list) and imgs and isinstance(imgs[0], list):
+        return len(imgs[0])
+    return None
 HEALTH_EVERY = float(os.getenv("HEALTH_EVERY", 5))   # kaynak örnekleme + health.json yazma aralığı (sn)
 LATENCY_WINDOW = int(os.getenv("HEALTH_WINDOW", 600))   # yüzdelikler için son N kare
 LAG_WARN_SEC = float(os.getenv("LAG_WARN_SEC", 2.0))     # kaynak zaman çizelgesinin bu kadar gerisinde: uyarı
@@ -117,6 +148,8 @@ class _Resources:
                                       else self.proc.num_fds())
             except Exception:                              # noqa: BLE001
                 pass
+        # FAZ 07-A: GPU ölçülemiyorsa değer None kalır ve nedeni ayrı yazılır (0 gösterilmez)
+        out["gpu_status"] = "not_cuda_device" if self.gpu_index is None else "nvml_unavailable"
         if self.nvml is not None:
             nv, h = self.nvml
             try:
@@ -124,8 +157,9 @@ class _Resources:
                 mem = nv.nvmlDeviceGetMemoryInfo(h)
                 out["gpu_mem_used_mb"] = round(mem.used / 2**20, 1)
                 out["gpu_mem_total_mb"] = round(mem.total / 2**20, 1)
+                out["gpu_status"] = "ok"
             except Exception:                              # noqa: BLE001
-                pass
+                out["gpu_status"] = "nvml_error"
         if self.gpu_index is not None:
             try:
                 import torch
@@ -140,15 +174,24 @@ class _Resources:
 class CameraTelemetry:
     """Tek kameranın ölçümleri. Üretici (run_once) thread'inden güncellenir; snapshot() başka thread'den okunabilir."""
     STAGES = ("frame_ms", "wait_ms", "preprocess_ms", "inference_ms", "postprocess_ms", "bytetrack_ms", "match_ms",
-              "monitor_ms", "render_ms", "submit_ms")
+              "monitor_ms", "render_ms", "submit_ms", "source_wait_ms", "decision_ms", "event_to_outbox_ms")
 
     def __init__(self, camera_id: str, *, device: str | None = None, window: int = LATENCY_WINDOW,
-                 clock=time.monotonic, wall=time.time, sample_resources: bool = True):
+                 clock=time.monotonic, wall=time.time, sample_resources: bool = True, environ=None):
         self.camera_id = camera_id
         self.clock, self.wall = clock, wall
         self.lock = threading.Lock()
         self.started_mono = clock()
         self.started_at = wall()
+        # FAZ 07-A: süreç örneği kimliği. Kamera süreci yeniden başlarsa sayaçlar sıfırdan başlar ve kimlik değişir;
+        # toplayıcılar eski süreç ölçümlerini yenisiyle BİRLEŞTİRMEZ (seri anahtarı = kamera + instance_id).
+        self.instance_id = secrets.token_hex(6)
+        self.origin, self.profile = perf_origin(environ)
+        self.window = window
+        self.fps_window = perfstats.RateWindow(PERF_FPS_WINDOW_SEC)
+        self.frames = {"processed": 0, "source_consumed_est": 0, "skipped_stride": 0}
+        self.queue = {"mode": None, "capacity": None, "depth": deque(maxlen=window), "max": 0}
+        self.last_frame_wall = None
         self.timings = {k: deque(maxlen=window) for k in self.STAGES}
         self.lag = deque(maxlen=window)
         self.startup = deque(maxlen=100)                   # run başlangıcı -> ilk kare (kaynak açma + model hazırlığı)
@@ -210,7 +253,21 @@ class CameraTelemetry:
             self.counters["runs_started"] += 1
             self._last_sig, self._same_since = None, None
             self.last_frame_mono = None                    # önceki run'ın son karesi yeni run'da 'stalled' sayılmasın
+            self.fps_window.reset()                        # yeni run: kaynak açma süresi FPS'i düşürmesin
             self._set_state("connected")
+
+    def set_queue_mode(self, mode: str | None, capacity: int | None = None) -> None:
+        """Kaynak ile çıkarım arasındaki kuyruk: 'stream_buffer' (FIFO, dolunca okuyucu bekler; kare düşmez, gecikme
+        birikir), 'latest_only' (yalnız son kare; eski kareler düşer), 'file_sync' (kuyruk yok; çözme döngüde)."""
+        with self.lock:
+            self.queue["mode"], self.queue["capacity"] = mode, capacity
+
+    def queue_depth(self, depth: int | None) -> None:
+        if depth is None:
+            return
+        with self.lock:
+            self.queue["depth"].append(int(depth))
+            self.queue["max"] = max(self.queue["max"], int(depth))
 
     def run_disturbed(self) -> bool:
         """Bu run'da akış dondu (kareler arası >= STALL_WARN_SEC) veya sinyal kaybı (>= 3 tek renk kare) görüldü mü.
@@ -251,6 +308,12 @@ class CameraTelemetry:
             if self.run["first_mono"] is not None and self.last_frame_mono is not None:
                 self.run["max_gap_sec"] = max(self.run["max_gap_sec"], round(now - self.last_frame_mono, 2))
             self.last_frame_mono = now
+            self.last_frame_wall = self.wall()
+            self.fps_window.mark(now)
+            stride = self.run.get("vid_stride") or 1
+            self.frames["processed"] += 1
+            self.frames["source_consumed_est"] += stride   # okuyucu kare başına 'stride' kaynak karesi tüketir
+            self.frames["skipped_stride"] += stride - 1    # bilinçli atlama (VID_STRIDE); yük kaynaklı DEĞİL
             self.counters["frames_processed"] += 1
             self.run["frames"] += 1
             self.run["t"] = t
@@ -384,9 +447,54 @@ class CameraTelemetry:
                     "note": "track sayısı benzersiz kişi sayısı değildir; ANALIZ uygun sayılmaz",
                 },
                 "resources": dict(self.res_last),
+                "perf": self._perf(now),
             }
         out["flags"] = health_flags(out)
         return out
+
+    def _perf(self, now: float) -> dict:
+        """FAZ 07-A ölçüm sözleşmesi (kilit altında çağrılır). Değerler 'measured' (doğrudan ölçüm), 'estimated'
+        (varsayıma dayalı türetme; dayanağı 'basis' alanında) veya None (ölçülemez — sıfır gösterilmez)."""
+        run = self.run
+        stride = run.get("vid_stride") or 1
+        src_fps = run.get("source_fps")
+        kind = run.get("source_kind")
+        fw = self.fps_window.rate(now)
+        expected = round(src_fps / stride, 3) if src_fps else None
+        lag = list(self.lag)
+        q = self.queue
+        timings = {k: perfstats.summarize(v) for k, v in self.timings.items()}
+        return {
+            "schema": PERF_SCHEMA, "instance_id": self.instance_id, "origin": self.origin, "profile": self.profile,
+            "clock": "monotonic",
+            "process_started_at": _iso(self.started_at),
+            "last_frame_at": _iso(self.last_frame_wall) if self.last_frame_wall else None,
+            "fps": {"processed_window": fw["rate"], "window_sec": fw["window_sec"],
+                    "frames_in_window": fw["events_in_window"], "processed_1s": self.proc_fps,
+                    "source_nominal": src_fps, "vid_stride": stride, "expected_processed": expected,
+                    # okuyucunun tükettiği kaynak karesi hızı = işlenen x stride. Dosyada kesin; canlı akışta yükleyici
+                    # kare düşürmüyorsa (stream_buffer) geçerli, 'latest_only' modunda alt sınırdır.
+                    "input_consumed_est": round(fw["rate"] * stride, 3) if fw["rate"] is not None else None,
+                    "basis": "processed_frames_in_window"},
+            "frames": {"processed": self.frames["processed"],
+                       "source_consumed_est": self.frames["source_consumed_est"],
+                       "skipped_stride": self.frames["skipped_stride"],
+                       "dropped_load": 0 if kind == "file" else None,
+                       "dropped_load_basis": ("file_loader_never_drops" if kind == "file" else
+                                              "not_observable_in_loader" if kind else None),
+                       "no_signal_frames": self.counters["no_signal_frames"],
+                       "source_lost": self.counters.get("source_lost", 0),
+                       "reconnect_attempts": self.counters["reconnect_attempts"],
+                       "source_open_failures": self.counters["source_open_failures"]},
+            "queue": {"mode": q["mode"], "capacity": q["capacity"],
+                      "depth": perfstats.summarize(q["depth"], (50, 95)), "depth_max": q["max"]},
+            "latency_ms": timings,
+            "lag_sec": {"current": round(lag[-1], 3) if lag else None, **perfstats.summarize(lag, (50, 95, 99)),
+                        "basis": ("file_timeline" if kind == "file" else "synthetic_timeline" if kind == "synthetic"
+                                  else "nominal_fps_assumed" if kind else None)},
+            "sampling": {"method": "sliding_window", "window_frames": self.window,
+                         "fps_window_sec": PERF_FPS_WINDOW_SEC, "note": perfstats.SAMPLING_NOTE},
+        }
 
     def compact(self) -> dict:
         """Dashboard'a kare meta'sıyla giden küçük özet (yalnız sayılar ve sabit sözlük değerleri)."""
@@ -409,7 +517,11 @@ class CameraTelemetry:
                              "open_unevaluated_long": s["coverage"]["open_unevaluated_long"],
                              "open_unevaluated_max_sec": s["coverage"]["open_unevaluated_max_sec"],
                              "tracks_seen": s["coverage"]["tracks_seen"]},
-                "reconnects": s["counters"]["reconnect_attempts"]}
+                "reconnects": s["counters"]["reconnect_attempts"],
+                # FAZ 07-A: dashboard performans satırı (yalnız sayılar ve sabit sözlük değerleri)
+                "fps_window": s["perf"]["fps"]["processed_window"],
+                "expected_fps": s["perf"]["fps"]["expected_processed"],
+                "lag_basis": s["perf"]["lag_sec"]["basis"], "origin": s["perf"]["origin"]}
 
     def flush(self, force: bool = False) -> None:
         if self.out_path is None:

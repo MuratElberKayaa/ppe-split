@@ -259,6 +259,9 @@ def run_once(model, cid, name, source, sender, loop_no, stop=None):
     extra = {"stream_buffer": True} if (BUFFER and not is_file) else {}   # canlı akış/kamera: kare kaybını önle
     run_status, end_reason, error, progress = "error", "exception", None, {"t": 0.0, "frames": 0}
     tel.run_started(run_id, loop=loop_no, source_kind=kind, fps=fps, width=W, height=H, vid_stride=VID_STRIDE)
+    # FAZ 07-A: kaynak -> çıkarım kuyruğu (Ultralytics LoadStreams 30 karelik tampon; dosyada kuyruk yok)
+    tel.set_queue_mode("file_sync" if is_file else "stream_buffer" if extra else "latest_only",
+                       None if is_file else 30 if extra else 1)
     try:
         results = model.track(source=src, stream=True, persist=True, tracker=TRACKER,
                               conf=CONF, imgsz=IMGSZ, device=DEVICE, vid_stride=VID_STRIDE,
@@ -397,7 +400,14 @@ def _process(model, cid, results, fps, W, H, is_file, meta, monitor, tracker, se
         stage_ms = {"wait_ms": (got - loop_end) * 1e3, "preprocess_ms": sp.get("preprocess"),
                     "inference_ms": sp.get("inference"), "postprocess_ms": sp.get("postprocess"),
                     "bytetrack_ms": stage.pop("bytetrack_ms", None),
-                    "match_ms": (s1 - s0) * 1e3, "monitor_ms": (s2 - s1) * 1e3}
+                    "match_ms": (s1 - s0) * 1e3, "monitor_ms": (s2 - s1) * 1e3,
+                    "decision_ms": (s2 - s0) * 1e3}
+        # FAZ 07-A (yalnız ölçüm): üreteç bekleme süresinden model aşamaları çıkarılınca kalan = kaynak beklemesi.
+        # Dosyada ≈ kod çözme (+ stride ile atlanan karelerin grab'i); canlı akışta okuyucu kuyruğunu bekleme.
+        parts = [stage_ms[k] for k in ("preprocess_ms", "inference_ms", "postprocess_ms", "bytetrack_ms")]
+        if all(isinstance(p, (int, float)) for p in parts):
+            stage_ms["source_wait_ms"] = max(0.0, stage_ms["wait_ms"] - sum(parts))
+        tel.queue_depth(telemetry.loader_queue_depth(model))
         tel.frame(t=t, frame=r.orig_img, persons=persons, statuses=statuses, stage_ms={}, events=events)
 
         s3 = pc()
@@ -418,6 +428,8 @@ def _process(model, cid, results, fps, W, H, is_file, meta, monitor, tracker, se
         end = pc()
         stage_ms["submit_ms"] = (end - s4) * 1e3
         stage_ms["frame_ms"] = (end - loop_end) * 1e3   # kare döngüsü: çözme+YOLO+takip+karar+çizim+kuyruk
+        if events:                                   # FAZ 07-A: kare üreteçten çıktı -> olaylar outbox'a yazıldı
+            stage_ms["event_to_outbox_ms"] = (end - got) * 1e3
         tel.timings_add(stage_ms)
 
         if is_file:                              # dosyayı gerçek zamanlı hızda oynat

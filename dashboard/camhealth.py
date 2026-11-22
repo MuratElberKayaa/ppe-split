@@ -495,6 +495,48 @@ def ingest_state(ing: dict | None, now: float, stale_sec: float) -> dict | None:
     return {**out, "state": "UNKNOWN", "reason": "health_not_reported"}
 
 
+PERF_LAG_QUALITY = {"file_timeline": "measured", "synthetic_timeline": "measured", "nominal_fps_assumed": "estimated"}
+PERF_ORIGINS = ("production", "benchmark", "synthetic")
+
+
+def _pnum(v):
+    return round(float(v), 2) if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v \
+        and abs(v) < 1e6 else None
+
+
+def performance(ingest: dict | None, ing: dict | None) -> dict:
+    """FAZ 07-A analiz hızı satırı (yalnız /ingest/frame sağlık özetinden; dashboard monotonic saatiyle yaş).
+    quality: measured (güncel, analiz sürüyor) | stale (son bilinen değer, güncel veri yok) | unavailable (ölçüm yok
+    veya kamera görüntü işlemiyor — değerler None, 0 gösterilmez). lag_quality: measured (dosya zaman çizelgesi) |
+    estimated (canlı akışta nominal FPS varsayımı; gerçek çekim zamanı bilinmez) — uçtan uca alarm gecikmesi DEĞİLDİR.
+    origin: production | benchmark | synthetic (test ölçümü üretim ölçümü gibi gösterilmez)."""
+    out = {"quality": "unavailable", "reason": "no_data", "processed_fps": None, "expected_fps": None,
+           "fps_basis": None, "lag_sec": None, "lag_quality": None, "measured_age_sec": None, "origin": None}
+    if ing is None:
+        return out
+    h = ingest.get("health") if isinstance(ingest.get("health"), dict) else {}
+    origin = h.get("origin") if h.get("origin") in PERF_ORIGINS else None
+    fps, basis = _pnum(h.get("fps_window")), "window"
+    if fps is None:                                          # eski dedektör: yalnız 1 sn'lik anlık değer
+        fps, basis = _pnum(ingest.get("proc_fps")), "instant_1s"
+    lag = _pnum(h.get("lag_sec"))
+    out.update(measured_age_sec=ing["age"], origin=origin, expected_fps=_pnum(h.get("expected_fps")))
+    if ing["freshness"] == "stale":
+        out.update(quality="stale", reason="no_recent_data", processed_fps=fps, fps_basis=basis if fps is not None
+                   else None, lag_sec=lag, lag_quality=PERF_LAG_QUALITY.get(h.get("lag_basis")) if lag is not None
+                   else None)
+        return out
+    if h.get("state") != "connected":
+        out.update(reason="not_processing", expected_fps=None)
+        return out
+    if fps is None:
+        out.update(reason="not_reported")
+        return out
+    out.update(quality="measured", reason=None, processed_fps=fps, fps_basis=basis, lag_sec=lag,
+               lag_quality=PERF_LAG_QUALITY.get(h.get("lag_basis"), "estimated") if lag is not None else None)
+    return out
+
+
 def evaluate_camera(cid: str, view: dict, ingest: dict | None, now: float, ingest_stale_sec: float) -> dict:
     doc = view["doc"] if view["freshness"] == "fresh" else None
     sc = doc["cameras"].get(cid) if doc else None
@@ -512,6 +554,8 @@ def evaluate_camera(cid: str, view: dict, ingest: dict | None, now: float, inges
                           "flags": list((ingest.get("health") or {}).get("flags") or [])[:16],
                           "proc_fps": ingest.get("proc_fps") if isinstance(ingest.get("proc_fps"), (int, float))
                           and not isinstance(ingest.get("proc_fps"), bool) else None,
+                          "frame_ms_p95": _pnum((ingest.get("health") or {}).get("frame_ms_p95")),
+                          "inference_ms_p95": _pnum((ingest.get("health") or {}).get("inference_ms_p95")),
                           "outbox": ingest.get("outbox")}
     if sc is not None:
         state, reason = supervisor_camera_state(sc, doc["supervisor"]["state"])
@@ -540,6 +584,7 @@ def evaluate_camera(cid: str, view: dict, ingest: dict | None, now: float, inges
         # Yalnız (artık güncel olmayan) supervisor verisinden bilinen kamera: durumu KULLANILMAZ, yalnız bilgi yok.
         out.update(reason="no_recent_data", source="supervisor", freshness=view["freshness"],
                    data_age_sec=view["age_sec"])
+    out["performance"] = performance(ingest, ing)
     out["technical"] = tech
     return out
 

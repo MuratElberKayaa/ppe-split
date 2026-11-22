@@ -1506,6 +1506,22 @@ function techDetails(obj) {
     .map(([k, v]) => [k, typeof v === "object" ? JSON.stringify(v) : String(v)]);
   return el("details", { class: "hl-tech" }, el("summary", { text: "Teknik ayrıntı (yönetici)" }), kv(rows));
 }
+/* FAZ 07-A analiz hızı: ölçüm niteliği (Ölçüldü / Eski veri / Ölçüm yok) ve gecikmenin dayanağı (ölçüldü / tahmini)
+   açıkça yazılır; test/benchmark ölçümü "TEST VERİSİ" olarak işaretlenir. Gecikme uçtan uca alarm süresi değildir. */
+const PQ_TR = { measured: "Ölçüldü", stale: "Eski veri", unavailable: "Ölçüm yok" };
+function perfText(p, base) {
+  if (!p || !PQ_TR[p.quality] || p.quality === "unavailable")
+    return "Ölçüm yok" + (p && p.reason === "not_processing" ? " (görüntü işlenmiyor)" : "");
+  const parts = [];
+  if (p.processed_fps != null)
+    parts.push(`${p.processed_fps.toFixed(1)} kare/sn` + (p.expected_fps != null ? ` (gereken ${p.expected_fps.toFixed(1)})` : ""));
+  if (p.lag_sec != null)
+    parts.push(`birikme ${Math.max(0, p.lag_sec).toFixed(1)} sn ${p.lag_quality === "measured" ? "(ölçüldü)" : "(tahmini)"}`);
+  let s = (parts.join(" · ") || "–") + ` · ${PQ_TR[p.quality]}`;
+  if (p.measured_age_sec != null) s += ` (${fmtAgo(agoNow(p.measured_age_sec, base))})`;
+  if (p.origin && p.origin !== "production") s += " · TEST VERİSİ";
+  return s;
+}
 function healthCard(c) {
   // "Yok" yalnız GÜNCEL süreç gözetimi verisiyle söylenebilir; aksi hâlde bilinmiyor.
   const base = HL.at, sup = String(c.source || "").startsWith("supervisor") && c.freshness === "fresh";
@@ -1515,6 +1531,7 @@ function healthCard(c) {
   const rows = [
     ["Son sinyal", whenText(c.signal_age_sec, base)],
     ["Son başarılı görüntü işleme", whenText(c.last_frame_age_sec, base)],
+    ["Analiz hızı", perfText(c.performance, base)],
     ["Son yeniden başlatma", restart],
     left != null && ["Sonraki deneme", `${left} sn içinde`],
     c.breaker && c.breaker !== "closed" && ["Devre kesici", c.breaker === "open" ? "Açık (yeniden başlatma askıda)" : "Yarı açık (tek deneme)"],

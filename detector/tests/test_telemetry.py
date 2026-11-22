@@ -269,7 +269,10 @@ def test_frame_payload_carries_compact_health_once_per_second(_prod):
     assert with_health, "sağlık özeti kare meta'sına eklenmedi"
     h = with_health[-1]
     assert set(h) == {"state", "uptime_sec", "proc_fps", "source_fps", "vid_stride", "lag_sec", "last_frame_age_sec",
-                      "frame_ms_p95", "inference_ms_p95", "flags", "coverage", "reconnects"}
+                      "frame_ms_p95", "inference_ms_p95", "flags", "coverage", "reconnects",
+                      # FAZ 07-A performans satırı (dashboard observability.sanitize_health beyaz listesi)
+                      "fps_window", "expected_fps", "lag_basis", "origin"}
+    assert h["lag_basis"] == "nominal_fps_assumed" and h["origin"] == "production"
     assert h["coverage"]["visible"] == 1 and h["state"] == "connected"
     assert "S3cr3t" not in json.dumps(h) and "rtsp" not in json.dumps(h)
 
