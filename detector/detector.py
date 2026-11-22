@@ -40,6 +40,7 @@ import cv2
 import torch
 from ultralytics import YOLO
 
+import camconfig
 import camlock
 import camwatch
 import detector_env
@@ -95,8 +96,12 @@ GREEN, RED, GRAY = (0, 200, 0), (0, 0, 255), (160, 160, 160)
 def parse_sources():
     """Öncelik: komut satırı > .env (VIDEO_SOURCES + YOUTUBE_n/SOURCE_n) > sources.txt > videos/ klasörü > VIDEO_SOURCE.
     Kamera kimliği: '[kimlik]Etiket=kaynak' öneki (sabit) > CAMERA_ID_MODE=source (kaynaktan türetilir) >
-    'cam<sıra>' (eski davranış; sıra değişirse kimlik kayar, açılışta uyarılır). Bkz. protocol.camera_entries."""
+    'cam<sıra>' (eski davranış; sıra değişirse kimlik kayar, açılışta uyarılır). Bkz. protocol.camera_entries.
+    FAZ 06-C: komut satırı yoksa ve CAMERA_CONFIG_FILE tanımlıysa dashboard'da yönetilen kameralar (camconfig.py sync
+    ile yazılmış dosya + detector/.env CAMERA_CRED_<kimlik>) mevcut kaynaklara EKLENİR; o durumda videos/ yedeği
+    kullanılmaz. Dosya sorunu camconfig.ConfigError'dır (main: kod 2, fatal). Tanımlı değilse davranış aynıdır."""
     raw = sys.argv[1:]
+    cfg = None if raw else camconfig.config_path()
     if not raw:
         raw = [x.strip() for x in os.getenv("VIDEO_SOURCES", "").split(",") if x.strip()]
         numbered = []
@@ -110,15 +115,17 @@ def parse_sources():
         if f.exists():
             raw = [l.strip() for l in f.read_text(encoding="utf-8").splitlines()
                    if l.strip() and not l.strip().startswith("#")]
-    if not raw:                                   # videos/ klasöründeki tüm videolar
+    managed, versions = camconfig.load_sources(cfg) if cfg is not None else ([], {})
+    if not raw and cfg is None:                   # videos/ klasöründeki tüm videolar
         vd = Path(__file__).with_name("videos")
         exts = {".mp4", ".avi", ".mov", ".mkv", ".m4v", ".webm"}
         if vd.is_dir():
             raw = [str(f) for f in sorted(vd.iterdir())
                    if f.suffix.lower() in exts and not f.name.startswith(".")]
-    if not raw:
+    if not raw and cfg is None:
         raw = [os.getenv("VIDEO_SOURCE", "videos/video.mp4")]
-    entries, warnings = protocol.camera_entries(raw, os.getenv("CAMERA_ID_MODE", "index").strip().lower())
+    entries, warnings = protocol.camera_entries(raw + managed, os.getenv("CAMERA_ID_MODE", "index").strip().lower())
+    camconfig.publish_versions(versions)          # kamera süreçleri kare meta'sına config_version ekler
     for w in warnings:
         print(f"UYARI: {w}", flush=True)
     return entries
@@ -232,6 +239,8 @@ def run_once(model, cid, name, source, sender, loop_no, stop=None):
     is_file = isinstance(src, str) and os.path.isfile(src)
     meta = {"source": shown, "source_kind": kind, "run_id": run_id, "fps": round(fps, 1), "width": W, "height": H,
             "status": "running", "error": None, "loop": loop_no, "proc_fps": 0.0}
+    if camconfig.version_for(cid) is not None:   # FAZ 06-C: uygulanan yönetilen yapılandırma sürümü (yalnız bilgi)
+        meta["config_version"] = camconfig.version_for(cid)
 
     model.predictor = None                       # tracker durumunu sıfırla
     monitor = core.PPEMonitor()
@@ -301,6 +310,8 @@ def offline_frame(name: str, reason: str):
 def _send_offline(cid, name, source, sender, tel, reason):
     meta = {"source": protocol.redact_source(source), "source_kind": protocol.source_kind(source),
             "status": "reconnecting", "error": reason, "proc_fps": 0.0, "health": tel.compact()}
+    if camconfig.version_for(cid) is not None:
+        meta["config_version"] = camconfig.version_for(cid)
     sender.submit(offline_frame(name, reason), {"meta": meta, "summary": None, "people": [], "camera_id": cid})
 
 
@@ -515,6 +526,11 @@ def main():
         sources = parse_sources()
     except protocol.ProtocolError as exc:
         print(f"HATA: kaynak yapılandırması geçersiz: {protocol.redact_text(exc)}", flush=True)
+        sys.exit(2)
+    except camconfig.ConfigError as exc:         # FAZ 06-C: yönetilen kamera dosyası / kimlik bilgisi (fatal, döngü yok)
+        print(f"HATA: kamera yapılandırma dosyası kullanılamıyor ({exc.code}"
+              + (f", kamera {exc.camera_id}" if exc.camera_id else "") + "); dedektör başlatılmadı. "
+              "Bkz. python camconfig.py status", flush=True)
         sys.exit(2)
     print(f"Model: {MODEL_PATH} | Cihaz: {DEVICE} | Dashboard: {protocol.redact_source(DASHBOARD_URL)} | "
           f"Kaynak sayısı: {len(sources)}", flush=True)

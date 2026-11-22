@@ -432,4 +432,4 @@ def test_0007_downgrade_refuses_when_reviews_exist(api, engine, db_url):
         command.downgrade(alembic_cfg(), "0006")
     assert count(engine, "incident_review_history") == 1
     with engine.connect() as c:
-        assert c.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0007"
+        assert c.execute(text("SELECT version_num FROM alembic_version")).scalar() == "0008"   # tek transaction

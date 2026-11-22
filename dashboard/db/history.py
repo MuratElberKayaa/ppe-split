@@ -39,7 +39,7 @@ from sqlalchemy import Numeric, String, and_, case, cast, false, func, literal, 
 from sqlalchemy.orm import Session
 
 from . import reviews
-from .models import Camera, DetectorRun, Incident, PersonRunReport, ViolationEvent
+from .models import Camera, CameraConfig, DetectorRun, Incident, PersonRunReport, ViolationEvent
 
 STATUSES = ("closed", "active", "stale", "run_end", "orphan", "unknown")
 EQUIPMENT = ("helmet", "vest", "both", "helmet_only", "vest_only")
@@ -319,8 +319,14 @@ def list_cameras(s: Session, *, active_window: float, camera_scope=None) -> list
 
 
 def camera_inventory(s: Session, limit: int = 1000) -> list:
-    """FAZ 06-A sağlık ekranı: yalnız kimlik, ad, son görülme (sayım/alt sorgu yok; kapsam çağıranda süzülür)."""
-    rows = s.execute(select(CAM.c.id, CAM.c.name, CAM.c.last_seen_at).order_by(CAM.c.id).limit(limit)).mappings().all()
+    """FAZ 06-A sağlık ekranı: yalnız kimlik, ad, son görülme (sayım/alt sorgu yok; kapsam çağıranda süzülür).
+    FAZ 06-C: yönetilen kameranın görünen adı, saha/bölüm ve istenen etkin/pasif durumu (camera_configs, kimlik
+    bilgisi yok). managed=False: .env ile tanımlı eski kamera (pasifleştirilemez, hep etkin sayılır)."""
+    CC = CameraConfig.__table__
+    rows = s.execute(select(CAM.c.id, CAM.c.name, CAM.c.last_seen_at, CC.c.display_name, CC.c.site,
+                            CC.c.desired_enabled, CC.c.camera_id.isnot(None).label("managed"))
+                     .select_from(CAM.outerjoin(CC, CC.c.camera_id == CAM.c.id))
+                     .order_by(CAM.c.id).limit(limit)).mappings().all()
     return [dict(r) for r in rows]
 
 

@@ -36,7 +36,8 @@ PG_IMAGE = "postgres:17@sha256:b8faeff7712663c2773a190181e1246e37e364b887611c046
 TABLES = ("cameras", "detector_runs", "incidents", "violation_events", "person_run_reports")
 # FAZ 01: sonraki migration'larla gelen tablolar. Yalnız VARSA sayılır (0006'daki sistemler bozulmaz):
 # 0004 kimlik/oturum/denetim, 0007 insan incelemesi (incident_reviews + yalnız-ekleme geçmişi).
-OPTIONAL_TABLES = ("app_users", "user_sessions", "audit_log", "incident_reviews", "incident_review_history")
+OPTIONAL_TABLES = ("app_users", "user_sessions", "audit_log", "incident_reviews", "incident_review_history",
+                   "camera_configs")                           # 0008 yönetilen kamera yapılandırması (FAZ 06-C)
 SNAPSHOT_NAME = re.compile(r"^[A-Za-z0-9_.-]+\.jpg$")
 # Doğrulanmış hedef: kind "main" | "ephemeral"; container tam ID (ad DEĞİL)
 _TARGET = {"container": None, "kind": None}

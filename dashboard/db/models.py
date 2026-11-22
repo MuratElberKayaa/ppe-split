@@ -10,6 +10,7 @@ from sqlalchemy import (BigInteger, Boolean, CheckConstraint, ForeignKey, Foreig
                         Integer, Numeric, SmallInteger, String, Text, UniqueConstraint, func, text)
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.sql.elements import conv
 from sqlalchemy.types import DateTime
 
 from .base import Base
@@ -228,6 +229,56 @@ class AuditLog(Base):
 
 REVIEW_DECISIONS = ("CONFIRMED_VIOLATION", "FALSE_ALARM", "INCONCLUSIVE")   # 0007; UNREVIEWED = satır yok
 REVIEW_NOTE_MAX = 500
+
+CAMERA_CONFIG_SCHEMES = ("rtsp", "rtsps")
+CAMERA_CONFIG_CHECKS = {   # 0008 ile birebir (test_check_constraint_names_match_orm)
+    "display_name_format": "char_length(display_name) BETWEEN 1 AND 120 AND display_name !~ '[]=[]' AND display_name !~ '[[:cntrl:]]'",
+    "site_format": "site IS NULL OR (char_length(site) BETWEEN 1 AND 120 AND site !~ '[[:cntrl:]]')",
+    "scheme": "source_scheme IN ('rtsp', 'rtsps')",
+    "host_format": "source_host ~ '^[A-Za-z0-9.:-]{1,253}$'",
+    "port_range": "source_port BETWEEN 1 AND 65535",
+    "path_format": "char_length(source_path) <= 512 AND source_path ~ '^/[^[:space:]@]*$'",
+    "versions_positive": "config_version >= 1 AND revision >= 1",
+    "sync_result": "sync_result IS NULL OR sync_result IN ('staged', 'failed')",
+    "sync_consistent": "(sync_result IS NULL) = (sync_version IS NULL)",
+    "sync_reason_format": "sync_reason IS NULL OR sync_reason ~ '^[a-z0-9_]{1,40}$'",
+    "test_result_format": "test_result IS NULL OR test_result ~ '^[a-z0-9_]{1,40}$'",
+}
+
+
+class CameraConfig(Base):
+    """0008: dashboard'da yönetilen kameranın İSTENEN yapılandırması (cameras = gözlem; bu tablo = istek). Kimlik
+    bilgisi YOKTUR (yalnız şema/host/port/yol). config_version: dedektörü ilgilendiren her değişiklikte +1; revision:
+    iyimser kilit. sync_*: dedektör bilgisayarındaki `camconfig.py sync` sonucu. Satır silinmez; pasif = desired_enabled
+    false (geçmiş kayıtlar ve snapshot'lar etkilenmez)."""
+    __tablename__ = "camera_configs"
+    __table_args__ = (
+        *[CheckConstraint(sql, name=name) for name, sql in CAMERA_CONFIG_CHECKS.items()],
+        # yinelenen kamera: aynı (normalize) kaynak iki kimlikle yönetilemez; ad açık (kural adı 63 karakteri aşardı)
+        UniqueConstraint("source_scheme", "source_host", "source_port", "source_path",
+                         name=conv("uq_camera_configs_source")),
+    )
+
+    camera_id: Mapped[str] = mapped_column(String(40), ForeignKey("cameras.id", ondelete="RESTRICT"), primary_key=True)
+    display_name: Mapped[str] = mapped_column(String(120))
+    site: Mapped[str | None] = mapped_column(String(120))
+    source_scheme: Mapped[str] = mapped_column(String(8))
+    source_host: Mapped[str] = mapped_column(String(253))
+    source_port: Mapped[int] = mapped_column(Integer)
+    source_path: Mapped[str] = mapped_column(String(512))
+    credential_required: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+    desired_enabled: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+    config_version: Mapped[int] = mapped_column(Integer, server_default=text("1"))
+    revision: Mapped[int] = mapped_column(Integer, server_default=text("1"))
+    created_at: Mapped[datetime] = mapped_column(TZ, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(TZ, server_default=func.now())
+    updated_by: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("app_users.id", ondelete="RESTRICT"))
+    sync_version: Mapped[int | None] = mapped_column(Integer)
+    sync_result: Mapped[str | None] = mapped_column(String(16))
+    sync_reason: Mapped[str | None] = mapped_column(String(40))
+    sync_at: Mapped[datetime | None] = mapped_column(TZ)
+    test_at: Mapped[datetime | None] = mapped_column(TZ)
+    test_result: Mapped[str | None] = mapped_column(String(40))
 
 
 class IncidentReview(Base):

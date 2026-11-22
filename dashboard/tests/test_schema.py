@@ -207,7 +207,7 @@ def test_report_unknown_run_rejected(conn):
 def test_all_timestamps_are_timestamptz(conn):
     rows = conn.execute(text("SELECT table_name, column_name, data_type FROM information_schema.columns "
                              "WHERE table_schema = 'public' AND column_name LIKE '%\\_at' ESCAPE '\\'")).all()
-    assert len(rows) == 19                                    # 0004: +7, 0005: +1, 0007: +2 (reviewed_at, decided_at)
+    assert len(rows) == 23              # 0004: +7, 0005: +1, 0007: +2, 0008: +4 (created/updated/sync/test_at)
     assert {r.data_type for r in rows} == {"timestamp with time zone"}, rows
 
 

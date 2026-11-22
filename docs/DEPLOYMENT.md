@@ -119,6 +119,43 @@ cd ..; docker compose -f docker-compose.yml -f docker-compose.observability.yml 
   bellektedir (dashboard yeniden başlayınca sıfırlanır, DB'ye yazılmaz). "Gördüm" uyarıyı yalnız o tarayıcıda susturur.
   Ayrıntı: `docs/productization/PHASE_06B_CAMERA_ALERTS_REPORT.md`.
 
+## Kamera yönetimi (FAZ 06-C)
+
+Dashboard'daki **Kameralar** sekmesinden yönetici kamera ekler, adını/sahasını/adresini düzenler, bağlantıyı test eder,
+pasifleştirir veya `.env` ile tanımlı mevcut kamerayı aynı kimlikle **yönetime alır** (geçmiş ihlaller, görüntüler ve
+kamera yetkileri korunur). Diğer roller yalnız yetkili oldukları kameraları okur. Kamera silinmez; pasifleştirme
+geçmiş kayıtları, görüntüleri ve bekleyen outbox olaylarını silmez. Gerekli: migration **0008** (`camera_configs`).
+
+**Kaydetmek uygulamak değildir.** Dedektör kaynak listesini yalnız açılışta okur; dashboard dedektörü uzaktan
+yeniden başlatmaz. Değişiklik "Beklemede" görünür ve dedektör bilgisayarında şu adımlarla uygulanır:
+
+```powershell
+cd detector
+# bir kez: detector\.env içine
+#   CAMERA_CONFIG_FILE=cameras.json
+#   CAMERA_CRED_<kamera_kimliği>=kullanici:parola      (kimlik bilgisi isteyen her kamera için)
+.venv\Scripts\python camconfig.py sync --dry-run       # kontrol (hiçbir şey yazmaz)
+.venv\Scripts\python camconfig.py sync                 # cameras.json yazılır, önceki .bak olarak kalır
+.venv\Scripts\python supervisor.py stop                # (supervisor yoksa dedektörü Ctrl+C ile durdurun)
+.venv\Scripts\python supervisor.py run
+.venv\Scripts\python camconfig.py status               # bu bilgisayar ile dashboard sürümleri
+.venv\Scripts\python camconfig.py rollback             # sorun olursa: önceki yapılandırma + yeniden başlatma
+```
+
+- Kullanıcı adı/parola dashboard'a **girilemez ve orada saklanmaz** (güvenli saklama altyapısı yok; mevcut yöntem:
+  dedektör bilgisayarındaki `detector/.env`). `cameras.json` kimlik bilgisi içermez.
+- `sync` hep-ya-da-hiç çalışır: bir etkin kamerada kimlik bilgisi eksik/geçersizse veya aynı fiziksel kaynak iki
+  kimlikle tanımlıysa dosya **yazılmaz** ve dashboard'da "Uygulanamadı" + neden görünür. Dosya eksik/bozuksa dedektör
+  kod 2 ile başlamaz (supervisor yeniden başlatma döngüsüne girmez; eski kaynaklara sessizce dönülmez).
+- `CAMERA_CONFIG_FILE` tanımlıyken `.env`'deki `VIDEO_SOURCES`/`YOUTUBE_n` kameraları da çalışmaya devam eder
+  ("Yönetilmiyor"); `videos/` klasörü yedeği kullanılmaz. Tanımlı değilse dedektör davranışı değişmez.
+- Durumlar: **Beklemede** (sync veya yeniden başlatma bekliyor), **Uygulandı** (dedektör karede aynı sürümü
+  bildiriyor; pasifte: kamera artık veri göndermiyor), **Uygulanamadı** (neden yazılı). "Gerçek sağlık" ayrı sütundur.
+- Bağlantı testi dashboard container'ının ağından, kimlik bilgisi olmadan yapılır (RTSP OPTIONS) ve yalnız kök
+  `.env`'deki `CAMERA_ALLOWED_NETWORKS` (ör. `10.0.5.0/24`) ve `CAMERA_ALLOWED_PORTS` hedeflerine izin verir; boşsa
+  kapalıdır. Geri döngü, bulut metadata, Docker iç ağları ve tek etiketli adlar her zaman reddedilir. Başarılı test
+  görüntü akışını ve parolayı doğrulamaz; dedektör bilgisayarının erişimi farklı olabilir.
+
 ## Kamera kimliği
 
 ```

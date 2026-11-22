@@ -97,6 +97,10 @@ services:
       # sorumlusunun kararıdır; otomatik imha ayrıca RETENTION_AUTO=1 ister (docs/DATABASE.md "Görüntü imhası").
       SNAPSHOT_RETENTION_DAYS: ${SNAPSHOT_RETENTION_DAYS:-}
       RETENTION_AUTO: ${RETENTION_AUTO:-0}
+      # FAZ 06-C kamera bağlantı testi: yalnız bu ağlardaki kameralar sınanır (ör. 10.0.5.0/24). Boş = test KAPALI.
+      # Geri döngü, metadata ve Docker iç ağları bu listeden bağımsız olarak her zaman reddedilir.
+      CAMERA_ALLOWED_NETWORKS: ${CAMERA_ALLOWED_NETWORKS:-}
+      CAMERA_ALLOWED_PORTS: ${CAMERA_ALLOWED_PORTS:-554,8554,322}
       RETENTION_AUTO_MAX: ${RETENTION_AUTO_MAX:-5000}
     depends_on:
       db:

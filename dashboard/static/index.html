@@ -284,6 +284,22 @@
   ol.hist { margin: 6px 0; padding-left: 18px; }
   ol.hist li { margin-bottom: 6px; overflow-wrap: anywhere; }
   ol.hist .hs { font-size: 11.5px; padding: 0 6px; }
+
+  /* ---------- kamera yönetimi (FAZ 06-C): yapılandırma durumu sağlık durumundan ayrı rozet (kesik kenarlı) ---------- */
+  .cfg { display: inline-block; padding: 1px 8px; font-size: 12px; font-weight: 700; border: 2px dashed currentColor; white-space: nowrap; }
+  .cfg.APPLIED { color: var(--ok); } .cfg.PENDING { color: var(--ink-soft); } .cfg.FAILED { color: var(--bad); }
+  .cfg.NOT_MANAGED { color: var(--ink-soft); border-style: dotted; font-weight: 500; }
+  .cm-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  #cmTable td { vertical-align: top; }
+  #cmTable td.ops button { margin: 0 4px 4px 0; }
+  .cm-form label { flex: 1 1 220px; }
+  .cm-form label.cm-check { flex-direction: row; align-items: center; gap: 8px; color: var(--ink); font-size: 14px; flex-basis: 100%; }
+  .cm-form label.cm-check input { min-width: 0; width: auto; }
+  .cm-form .cm-cred { flex-basis: 100%; font-size: 13px; padding: 8px 10px; border-left: 4px solid var(--ink-soft);
+                      background: var(--concrete); overflow-wrap: anywhere; }
+  #cmTestResult { flex-basis: 100%; font-size: 13.5px; }
+  #cmTestResult .ok { color: var(--ok); font-weight: 700; } #cmTestResult .bad { color: var(--bad); font-weight: 700; }
+  .cm-form [aria-invalid="true"] { border-color: var(--bad); outline: 2px solid var(--bad); }
 </style>
 </head>
 <body>
@@ -314,6 +330,7 @@
   <button role="tab" id="tab-history" data-view="history" aria-controls="view-history" aria-selected="false">İhlal Geçmişi</button>
   <button role="tab" id="tab-stats" data-view="stats" aria-controls="view-stats" aria-selected="false">İstatistikler</button>
   <button role="tab" id="tab-runs" data-view="runs" aria-controls="view-runs" aria-selected="false">Kamera / Run Raporları</button>
+  <button role="tab" id="tab-cams" data-view="cams" aria-controls="view-cams" aria-selected="false">Kameralar</button>
 </nav>
 <div class="alert-bar" id="alertBar" role="status" aria-live="polite" hidden></div>
 
@@ -462,6 +479,46 @@
     <div class="status-line" id="rStatus" aria-live="polite"></div>
   </div>
 </div>
+
+<div class="page" id="view-cams" role="tabpanel" aria-labelledby="tab-cams" hidden>
+  <div class="box">
+    <div class="head"><h2>Kameralar</h2>
+      <div class="cm-actions"><button type="button" id="cmAdd" class="primary" hidden>Kamera ekle</button>
+        <button type="button" id="cmReload">Yenile</button></div></div>
+    <p class="note" style="padding-top:10px">"Yapılandırma" kayıtlı ayarın dedektörde uygulanıp uygulanmadığını, "Sağlık"
+      ise kameranın gerçek durumunu gösterir; ikisi ayrıdır. Kaydedilen değişiklik dedektöre otomatik uygulanmaz: dedektör
+      bilgisayarında <code>python camconfig.py sync</code> çalıştırılıp dedektör yeniden başlatıldığında "Uygulandı" olur.
+      Pasifleştirme geçmiş ihlal kayıtlarını ve görüntüleri silmez.</p>
+    <div class="tscroll" id="cmTable"></div>
+    <div class="status-line" id="cmStatus" aria-live="polite"></div>
+  </div>
+</div>
+
+<dialog id="cmDlg" class="panel" aria-labelledby="cmDlgTitle">
+  <div class="dlg-head"><h2 id="cmDlgTitle">Kamera</h2><button type="button" id="cmDlgClose">Kapat</button></div>
+  <div class="dlg-body">
+    <form id="cmForm" class="filters cm-form" novalidate>
+      <label>Kamera kimliği (kalıcı; sonradan değişmez)<input name="camera_id" maxlength="40" required autocomplete="off"
+        spellcheck="false"></label>
+      <label>Kamera adı<input name="name" maxlength="120" required autocomplete="off"></label>
+      <label>Saha / bölüm<input name="site" maxlength="120" autocomplete="off"></label>
+      <label>Protokol<select name="scheme"><option value="rtsp">rtsp</option><option value="rtsps">rtsps (TLS)</option></select></label>
+      <label>IP adresi veya ana makine adı<input name="host" maxlength="253" required autocomplete="off" spellcheck="false"
+        placeholder="ör. 10.0.5.21"></label>
+      <label>Port (boş: varsayılan)<input name="port" type="number" min="1" max="65535" placeholder="554"></label>
+      <label>Akış yolu<input name="path" maxlength="500" autocomplete="off" spellcheck="false" placeholder="/stream1"></label>
+      <label class="cm-check"><input type="checkbox" name="credential_required" checked> Kamera kullanıcı adı ve parola istiyor</label>
+      <div class="cm-cred" id="cmCred">Kullanıcı adı ve parola bu ekrandan girilemez ve dashboard'da saklanmaz (güvenli
+        saklama altyapısı yok). Dedektör bilgisayarında <code>detector/.env</code> dosyasına
+        <code id="cmCredVar">CAMERA_CRED_&lt;kimlik&gt;=kullanici:parola</code> satırını ekleyin. Adres alanlarına
+        kullanıcı adı, parola veya token yazmayın.</div>
+      <div class="actions"><button type="button" id="cmTest">Bağlantıyı test et</button>
+        <button type="submit" class="primary" id="cmSave">Kaydet</button></div>
+      <div id="cmTestResult" aria-live="polite"></div>
+      <div class="status-line" id="cmFormStatus" aria-live="polite" style="flex-basis:100%"></div>
+    </form>
+  </div>
+</dialog>
 
 <dialog id="dlg" aria-label="İhlal görüntüsü"><button type="button" class="dlg-x" id="dlgClose">Kapat</button><img id="dlgImg" alt="İhlal anı"></dialog>
 <dialog id="detail" class="panel" aria-labelledby="detailTitle">
@@ -876,7 +933,7 @@ function camCell(x) {
 }
 /* Modal: açan öğe hatırlanır, kapanınca (Escape, Kapat, arka plan) odak ona döner. */
 function openModal(d) { if (d.open) return; d._opener = document.activeElement; d.showModal(); }
-for (const id of ["dlg", "detail"]) $(id).addEventListener("close", () => {
+for (const id of ["dlg", "detail", "cmDlg"]) $(id).addEventListener("close", () => {
   const o = $(id)._opener; $(id)._opener = null;
   if (o && o.isConnected && typeof o.focus === "function") o.focus();
 });
@@ -1380,7 +1437,7 @@ const HS_TR = { HEALTHY: "Sağlıklı", DEGRADED: "Analiz sorunlu", DISCONNECTED
 const HS_ICON = { HEALTHY: "✓", DEGRADED: "!", DISCONNECTED: "⊘", RESTARTING: "↻", FATAL: "✕", UNKNOWN: "?" };
 const HS_SPECIAL = { "RESTARTING:starting": "Başlatılıyor", "UNKNOWN:stopped": "Durduruldu",
                      "UNKNOWN:analysis_ended": "Analiz bitti", "UNKNOWN:not_configured": "Bağlı değil",
-                     "FATAL:restart_limit_reached": "Denemeler tükendi" };
+                     "FATAL:restart_limit_reached": "Denemeler tükendi", "UNKNOWN:disabled": "Pasif" };
 const HR_TR = {
   camera_unreachable: "Kameraya bağlanılamıyor; dedektör yeniden bağlanmayı deniyor. Kamera, kablo veya ağ kontrol edilmeli.",
   no_signal: "Kamera bağlı ancak görüntü sinyali yok (siyah veya tek renk kare).",
@@ -1412,6 +1469,7 @@ const HR_TR = {
   clock_skew: "Dedektör bilgisayarı ile panel saatleri arasında büyük fark var; gözetim verisi güvenilir sayılmadı.",
   not_configured: "Süreç gözetimi bu panele bağlanmamış; kamera durumları yalnız dedektörden gelen canlı verilere göre değerlendiriliyor.",
   ui_outdated: "Sağlık bilgisi bir süredir güncellenemiyor; son bilinen durum gösterilmiyor.",
+  disabled: "Kamera yönetimden pasifleştirildi; analiz edilmesi beklenmiyor ve bağlantı uyarısı üretmez.",
   other: "Ayrıntı için yöneticinize başvurun." };
 // Süreç gözetimi şeridi için (kamera kartı metinlerinden farklı bağlam)
 const SUP_TR = {
@@ -1463,7 +1521,9 @@ function healthCard(c) {
     ["Veri güncelliği", (FRESH_TR[c.freshness] || "–") + (c.data_age_sec != null ? ` · ${fmtAgo(agoNow(c.data_age_sec, base))}` : "")],
     c.source === "inventory" && c.last_seen_at && ["Son kayıt", fmtDT(c.last_seen_at)],
   ].filter(Boolean);
-  const why = HR_TR[c.reason] || (c.state === "HEALTHY" ? "Kamera bağlı; görüntüler işleniyor." : HR_TR.other);
+  const why = (HR_TR[c.reason] || (c.state === "HEALTHY" ? "Kamera bağlı; görüntüler işleniyor." : HR_TR.other))
+    + (c.desired_enabled === false && c.reason !== "disabled"
+      ? " Kamera pasifleştirildi; dedektör yeniden başlatılınca analiz durur (uyarı üretmez)." : "");
   return el("article", { class: `hl-card ${HS_TR[c.state] ? c.state : "UNKNOWN"}`, "data-camera": c.camera_id,
                          "aria-label": `${c.name}: ${hsLabel(c.state, c.reason)}` },
     el("div", { class: "hl-top" }, el("span", { class: "hl-name", text: c.name }), hsBadge(c.state, c.reason)),
@@ -1655,8 +1715,253 @@ function stopHealth() { if (HL.timer) { clearInterval(HL.timer); HL.timer = null
 $("hlRefresh").onclick = () => loadHealth();
 document.addEventListener("visibilitychange", () => { if (!document.hidden && HL.timer) loadHealth(); });
 
+/* --- Kamera yönetimi (FAZ 06-C) ---
+   /api/cameras: envanter + yapılandırma uygulama durumu (PENDING/APPLIED/FAILED) + gerçek sağlık. Yazma yalnız admin
+   (sunucu denetler; arayüz düğmeleri yalnız kolaylıktır). Kimlik bilgisi alanı YOK: parola dashboard'a hiç gelmez.
+   Bu bölümdeki tüm adlar "cm"/"CM" önekli (FAZ 06-B'deki genel fonksiyon adı çakışması tekrarlanmasın). */
+const CM_STATE = { PENDING: "Beklemede", APPLIED: "Uygulandı", FAILED: "Uygulanamadı", NOT_MANAGED: "Yönetilmiyor" };
+const CM_REASON = {
+  awaiting_sync: "Dedektör bilgisayarında 'python camconfig.py sync' çalıştırılmalı, ardından dedektör yeniden başlatılmalı.",
+  awaiting_restart: "Yapılandırma dedektör bilgisayarına yazıldı; dedektör yeniden başlatılınca uygulanır.",
+  version_mismatch: "Dedektör farklı bir yapılandırma sürümüyle çalışıyor; sync ve yeniden başlatma gerekli.",
+  credential_missing: "Dedektör bilgisayarında bu kameranın kimlik bilgisi tanımlı değil (CAMERA_CRED_<kimlik>).",
+  credential_invalid: "Dedektör bilgisayarındaki kimlik bilgisi biçimi geçersiz (kullanici:parola olmalı).",
+  duplicate_source: "Aynı kaynak dedektörde başka bir kimlikle tanımlı (çift işleme engellendi).",
+  detector_config_invalid: "Dedektör yapılandırma hatası nedeniyle başlamadı; dedektör bilgisayarında 'python camconfig.py status' çalıştırın.",
+  duplicate_camera_elsewhere: "Kamera başka bir dedektör tarafından işleniyor; ikinci kez açılması engellendi.",
+  camera_lock_unavailable: "Kamera kilidi alınamadı; güvenlik için başlatılmadı.",
+  sync_failed: "Dedektör bilgisayarında yapılandırma uygulanamadı.",
+  legacy_env: "Dedektörün .env dosyasında tanımlı. Düzenlemek için aynı kimlikle yönetime alın (geçmiş kayıtlar korunur)." };
+const CM_TEST = {
+  rtsp_ok: ["ok", "RTSP sunucusu yanıt verdi."],
+  rtsp_auth_required: ["ok", "RTSP sunucusu yanıt verdi ve kimlik doğrulama istiyor (beklenen: parola dedektör bilgisayarında)."],
+  refused: ["bad", "Bağlantı reddedildi (port kapalı veya yanlış)."], timeout: ["bad", "Zaman aşımı: kamera yanıt vermedi."],
+  unreachable: ["bad", "Ağ üzerinden ulaşılamadı."], dns_failed: ["bad", "Ana makine adı çözülemedi."],
+  dns_timeout: ["bad", "Ad çözümleme zaman aşımına uğradı."], no_response: ["bad", "Bağlantı kuruldu ama yanıt gelmedi."],
+  not_rtsp: ["bad", "Bu adreste RTSP sunucusu yok."], tls_failed: ["bad", "TLS (rtsps) bağlantısı kurulamadı."],
+  redirect_not_followed: ["bad", "Sunucu başka adrese yönlendirdi; güvenlik için yönlendirme izlenmedi."],
+  rtsp_error_status: ["bad", "RTSP sunucusu hata döndürdü."],
+  target_denied: ["bad", "Adres izinli kamera ağlarında değil veya yasaklı bir hedef (yerel/iç servis)."],
+  port_not_allowed: ["bad", "Bu port bağlantı testi için izinli değil."],
+  policy_not_configured: ["bad", "Bağlantı testi kapalı: sistem yöneticisi izinli kamera ağlarını (CAMERA_ALLOWED_NETWORKS) tanımlamalı."] };
+const CM = { data: null, busy: false, edit: null, dirty: false };
+const cmCfgBadge = c => el("span", { class: `cfg ${c.state}`, text: CM_STATE[c.state] || c.state });
+const cmSrc = s => s ? `${s.scheme}://${s.host.includes(":") ? `[${s.host}]` : s.host}:${s.port}${s.path}` : "";
+async function cmSend(method, path, body) {      // döner { status, data }; postJSON ile aynı oturum/CSRF kuralı
+  const gen = SESSION;
+  const r = await fetch(path, { method, headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF || "" },
+                                body: JSON.stringify(body) });
+  if (gen !== SESSION) return { status: 0, data: null };
+  if (r.status === 401) { showLogin("Oturum sona erdi; tekrar giriş yapın."); return { status: 401, data: null }; }
+  let data = null;
+  try { data = await r.json(); } catch (e) { /* gövde JSON değil */ }
+  return { status: r.status, data };
+}
+function cmError(res) {
+  if (res.status === 403) return "Bu işlem için yetkiniz yok (yalnız yönetici).";
+  if (res.status === 429) return "Çok sık bağlantı testi; bir dakika sonra yeniden deneyin.";
+  if (res.status === 503) return "Veritabanına şu an ulaşılamıyor; birazdan tekrar deneyin.";
+  const d = res.data && res.data.detail;
+  if (Array.isArray(d) && d[0]) return d[0].msg;
+  if (d && typeof d === "object" && d.message) return d.message;
+  if (typeof d === "string") return d;
+  return `İşlem başarısız (HTTP ${res.status}).`;
+}
+async function cmLoad(note, noteErr) {            // note: işlem sonucu; yenilenen liste sayım satırıyla EZİLMEZ
+  if (CM.busy) return;
+  CM.busy = true;
+  const gen = SESSION;
+  if (!CM.data) setStatus("cmStatus", "Yükleniyor…");
+  try {
+    const d = await getJSON("/api/cameras");
+    if (gen !== SESSION) return;
+    CM.data = d;
+    cmRender();
+    setStatus("cmStatus", note || (`${d.cameras.length} kamera · ${new Date().toLocaleTimeString("tr-TR")}`
+      + (d.can_manage && d.connection_test !== "enabled" ? " · Bağlantı testi kapalı (izinli kamera ağı tanımlı değil)." : "")),
+      !!note && !!noteErr);
+  } catch (e) {
+    if (gen === SESSION && !(e instanceof ApiError && e.status === 0)) setStatus("cmStatus", e.message || "Kamera listesi alınamadı.", true);
+  } finally { CM.busy = false; }
+}
+function cmRender() {
+  const d = CM.data, admin = !!(d && d.can_manage);
+  $("cmAdd").hidden = !admin;
+  if (!d) return;
+  if (!d.cameras.length) {
+    $("cmTable").replaceChildren(el("div", { class: "empty", text: admin ? "Henüz kamera yok. \"Kamera ekle\" ile başlayın."
+      : "Yetkili olduğunuz kamera yok." }));
+    return;
+  }
+  const rows = d.cameras.map(c => {
+    const ops = el("td", { class: "ops" });
+    const toHealth = el("button", { type: "button", text: "Sağlık" });
+    toHealth.onclick = () => { showView("health", true); };
+    if (admin && c.managed) {
+      const ed = el("button", { type: "button", text: "Düzenle" });
+      ed.onclick = () => cmOpen(c);
+      const tg = el("button", { type: "button", text: c.desired_enabled ? "Pasifleştir" : "Etkinleştir" });
+      tg.onclick = () => cmToggle(c);
+      const ts = el("button", { type: "button", text: "Test" });
+      ts.onclick = () => cmTestSaved(c);
+      ops.append(ed, tg, ts);
+    } else if (admin) {
+      const ad = el("button", { type: "button", text: "Yönetime al" });
+      ad.onclick = () => cmOpen(null, c);
+      ops.append(ad);
+    }
+    ops.append(toHealth);
+    const lt = c.last_test ? `${(CM_TEST[c.last_test.result] || ["", c.last_test.result])[1]} (${fmtDT(c.last_test.at)})` : "–";
+    return el("tr", { "data-camera": c.camera_id, class: c.desired_enabled ? null : "cm-off" },
+      el("td", null, el("b", { text: c.name }), el("span", { class: "why", text: c.camera_id + (c.source ? ` · ${cmSrc(c.source)}` : "") })),
+      el("td", { text: c.site || "–" }),
+      el("td", null, cmCfgBadge(c.config), el("span", { class: "why", text: CM_REASON[c.config.reason] || "" })),
+      el("td", { text: c.managed ? (c.desired_enabled ? "Etkin" : "Pasif (istendi)") : "Etkin (.env)" }),
+      el("td", null, hsBadge(c.health.state, c.health.reason)),
+      el("td", { text: lt }),
+      el("td", { text: c.config_updated_at ? fmtDT(c.config_updated_at) : "–" }),
+      ops);
+  });
+  $("cmTable").replaceChildren(table(["Kamera", "Saha / bölüm", "Yapılandırma", "Etkin / pasif isteği", "Gerçek sağlık",
+    "Son bağlantı testi", "Son yapılandırma değişikliği", "İşlemler"], rows));
+}
+function cmField(name) { return $("cmForm").elements[name]; }
+function cmOpen(item, adopt) {
+  const f = $("cmForm");
+  f.reset();
+  [...f.elements].forEach(x => x.removeAttribute && x.removeAttribute("aria-invalid"));
+  CM.edit = item;
+  $("cmDlgTitle").textContent = item ? `Kamerayı düzenle: ${item.name}` : adopt ? "Kamerayı yönetime al" : "Kamera ekle";
+  cmField("camera_id").readOnly = !!(item || adopt);
+  if (item) {
+    cmField("camera_id").value = item.camera_id; cmField("name").value = item.name; cmField("site").value = item.site || "";
+    cmField("scheme").value = item.source.scheme; cmField("host").value = item.source.host;
+    cmField("port").value = item.source.port; cmField("path").value = item.source.path;
+    cmField("credential_required").checked = item.credential_required;
+  } else if (adopt) {
+    cmField("camera_id").value = adopt.camera_id; cmField("name").value = adopt.name;
+  }
+  cmCredHint();
+  $("cmTestResult").replaceChildren();
+  setStatus("cmFormStatus", adopt ? "Aynı kimlik korunur: geçmiş ihlaller, görüntüler ve kamera yetkileri değişmez." : "");
+  CM.dirty = false;
+  openModal($("cmDlg"));
+  (item || adopt ? cmField("name") : cmField("camera_id")).focus();
+}
+function cmCredHint() {
+  const id = cmField("camera_id").value.trim() || "<kimlik>";
+  $("cmCredVar").textContent = `CAMERA_CRED_${id}=kullanici:parola`;
+  $("cmCred").hidden = !cmField("credential_required").checked;
+}
+function cmClose(force) {
+  if (!force && CM.dirty && !confirm("Kaydedilmemiş değişiklikler var. Kapatılsın mı?")) return false;
+  CM.dirty = false;
+  $("cmDlg").close();
+  return true;
+}
+function cmBody() {
+  const v = n => cmField(n).value.trim();
+  const portV = v("port");
+  return { name: v("name"), site: v("site"), scheme: v("scheme"), host: v("host"),
+           port: portV === "" ? null : Number(portV), path: v("path") || "/",
+           credential_required: cmField("credential_required").checked };
+}
+function cmShowError(res) {
+  const d = res.data && res.data.detail;
+  const field = Array.isArray(d) && d[0] && d[0].loc ? d[0].loc[d[0].loc.length - 1] : null;
+  const map = { name: "name", site: "site", scheme: "scheme", host: "host", port: "port", path: "path", camera_id: "camera_id" };
+  if (map[field]) { cmField(map[field]).setAttribute("aria-invalid", "true"); cmField(map[field]).focus(); }
+  setStatus("cmFormStatus", cmError(res), true);
+}
+async function cmSave(e) {
+  e.preventDefault();
+  [...$("cmForm").elements].forEach(x => x.removeAttribute && x.removeAttribute("aria-invalid"));
+  const b = cmBody();
+  $("cmSave").disabled = true;
+  setStatus("cmFormStatus", "Kaydediliyor…");
+  let res;
+  try {
+    if (CM.edit) {
+      const body = { expected_revision: CM.edit.revision, name: b.name, scheme: b.scheme, host: b.host,
+                     port: b.port, path: b.path, credential_required: b.credential_required };
+      if (b.site) body.site = b.site; else body.clear_site = true;
+      res = await cmSend("PATCH", `/api/cameras/${encodeURIComponent(CM.edit.camera_id)}`, body);
+    } else {
+      res = await cmSend("POST", "/api/cameras", { camera_id: cmField("camera_id").value.trim(), ...b, site: b.site || null });
+    }
+  } catch (err) { res = { status: 0, data: { detail: "Dashboard sunucusuna ulaşılamıyor." } }; }
+  finally { $("cmSave").disabled = false; }
+  if (res.status === 200 || res.status === 201) {
+    cmClose(true);
+    cmLoad(`${res.data.name}: kaydedildi. Yapılandırma "${CM_STATE[res.data.config.state]}" — `
+      + (CM_REASON[res.data.config.reason] || ""));
+    return;
+  }
+  if (res.status === 0 && !res.data) return;
+  cmShowError(res);
+  if (res.status === 409 && CM.edit) {               // eşzamanlı değişiklik: güncel sürümü al, kullanıcının girdisi kalır
+    await cmLoad();
+    const cur = CM.data && CM.data.cameras.find(c => c.camera_id === CM.edit.camera_id);
+    if (cur) CM.edit = cur;
+    setStatus("cmFormStatus", cmError(res) + " Güncel sürüm yüklendi; değerlerinizi kontrol edip yeniden kaydedin.", true);
+  }
+}
+function cmShowTest(res) {
+  const box = $("cmTestResult");
+  if (res.status !== 200) { box.replaceChildren(el("span", { class: "bad", text: cmError(res) })); return; }
+  const [cls, msg] = CM_TEST[res.data.result] || ["bad", res.data.result];
+  box.replaceChildren(el("span", { class: cls, text: msg + (res.data.rtsp_status ? ` (RTSP ${res.data.rtsp_status})` : "") }),
+    el("span", { class: "why", text: `Test bu panelin sunucusundan yapıldı (${res.data.elapsed_ms} ms); dedektör bilgisayarının ağ `
+      + "erişimi farklı olabilir. Başarılı test görüntü akışını ve parolayı doğrulamaz." }));
+}
+async function cmTestDraft() {
+  const b = cmBody();
+  $("cmTest").disabled = true;
+  $("cmTestResult").replaceChildren(el("span", { class: "why", text: "Test ediliyor…" }));
+  let res;
+  try { res = await cmSend("POST", "/api/cameras/test", { scheme: b.scheme, host: b.host, port: b.port, path: b.path }); }
+  catch (err) { res = { status: 0, data: { detail: "Dashboard sunucusuna ulaşılamıyor." } }; }
+  finally { $("cmTest").disabled = false; }
+  if (res.status === 422) cmShowError(res);
+  cmShowTest(res);
+}
+async function cmTestSaved(c) {
+  setStatus("cmStatus", `${c.name}: bağlantı test ediliyor…`);
+  let res;
+  try { res = await cmSend("POST", "/api/cameras/test", { camera_id: c.camera_id }); }
+  catch (err) { res = { status: 0, data: { detail: "Dashboard sunucusuna ulaşılamıyor." } }; }
+  if (res.status === 200) {
+    const [cls, msg] = CM_TEST[res.data.result] || ["bad", res.data.result];
+    cmLoad(`${c.name}: ${msg} (panel sunucusundan test edildi)`, cls === "bad");
+  } else setStatus("cmStatus", `${c.name}: ${cmError(res)}`, true);
+}
+async function cmToggle(c) {
+  const on = !c.desired_enabled;
+  if (!on && !confirm(`"${c.name}" pasifleştirilsin mi?\n\nDedektör yeniden başlatıldığında bu kamera analiz edilmez ve `
+    + "bağlantı uyarısı üretmez. Geçmiş ihlal kayıtları, görüntüler ve bekleyen olaylar SİLİNMEZ.")) return;
+  let res;
+  try { res = await cmSend("POST", `/api/cameras/${encodeURIComponent(c.camera_id)}/${on ? "enable" : "disable"}`,
+                           { expected_revision: c.revision }); }
+  catch (err) { res = { status: 0, data: { detail: "Dashboard sunucusuna ulaşılamıyor." } }; }
+  if (res.status === 200) cmLoad(`${c.name}: ${on ? "etkinleştirme" : "pasifleştirme"} kaydedildi — `
+    + (CM_REASON[res.data.config.reason] || CM_STATE[res.data.config.state]));
+  else cmLoad(`${c.name}: ${cmError(res)}`, true);
+}
+$("cmForm").addEventListener("input", () => { CM.dirty = true; });
+$("cmForm").onsubmit = cmSave;
+cmField("camera_id").addEventListener("input", cmCredHint);
+cmField("credential_required").addEventListener("change", cmCredHint);
+$("cmTest").onclick = cmTestDraft;
+$("cmAdd").onclick = () => cmOpen(null);
+$("cmReload").onclick = () => cmLoad();
+$("cmDlgClose").onclick = () => cmClose(false);
+// Escape: kapanış önce burada yakalanır (Chromium, kullanıcı etkileşimi yoksa 'cancel' olayının iptaline izin vermez;
+// keydown'da engellemek kapanışı her durumda durdurur). 'cancel' yedek yoldur.
+$("cmDlg").addEventListener("keydown", e => { if (e.key === "Escape") { e.preventDefault(); cmClose(false); } });
+$("cmDlg").addEventListener("cancel", e => { e.preventDefault(); cmClose(false); });
+
 /* --- sekmeler --- */
-const VIEWS = ["live", "health", "history", "stats", "runs"];
+const VIEWS = ["live", "health", "history", "stats", "runs", "cams"];
 async function refreshView(v) {
   const st = { history: "hStatus", stats: "sStatus", runs: "rStatus" }[v];
   if (st) setStatus(st, "Yükleniyor…");          // kameralar yüklenirken önceki filtrenin eski sonucu yeni filtreyle yan yana görünmesin
@@ -1674,6 +1979,7 @@ function showView(v, user) {
   renderAlerts();                                 // şerit sağlık ekranında gizlenir, diğer ekranlarda görünür
   if (v === "health") { startHealth(); return; }
   stopHealth();
+  if (v === "cams") { cmLoad(); return; }
   if (v !== "live") refreshView(v);
 }
 document.querySelectorAll(".tabs button").forEach(b => { b.onclick = () => showView(b.dataset.view, true); });
@@ -1707,6 +2013,9 @@ function clearUserData() {         // önceki kullanıcının verisi (görüntü
                     "detailBody", "peopleWrap", "covWrap", "hlSup", "hlCounts", "hlList"]) $(id).replaceChildren();
   for (const id of ["hStatus", "sStatus", "rStatus", "hlStatus"]) setStatus(id, "");
   stopHealth(); HL.data = null; HL.at = 0; HL.okAt = 0; HL.histOpen.clear();
+  CM.data = null; CM.edit = null; CM.dirty = false; $("cmTable").replaceChildren(); setStatus("cmStatus", "");
+  if ($("cmDlg").open) $("cmDlg").close();
+  $("cmForm").reset(); $("cmTestResult").replaceChildren(); setStatus("cmFormStatus", "");
   stopAlerts();
   $("hMore").hidden = true; $("rMore").hidden = true; $("hRunChip").hidden = true;
   H.cursor = null; H.run = null; R.cursor = null; lastDaily = [];

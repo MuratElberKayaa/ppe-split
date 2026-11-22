@@ -21,6 +21,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import DBAPIError, IntegrityError, SQLAlchemyError
 
+import camconf
 import camhealth
 import observability as ops
 from auth import routes as auth_routes
@@ -28,7 +29,7 @@ from auth import security
 from auth import store as auth_store
 from auth.routes import require, require_csrf
 from auth.security import AuthCtx
-from db import history, reviews
+from db import camconfigs, history, reviews
 from db import repository as repo
 from db.health import check_ready
 from db.session import get_engine, get_session
@@ -768,9 +769,21 @@ def _live_entries(view: dict, camera_ok, entries: dict) -> dict:
         e["name"] = c.name
         e["ingest"] = {"mono": mono, "status": m.get("status"), "health": m.get("health"), "outbox": m.get("outbox"),
                        "proc_fps": m.get("proc_fps")}
+        rv = m.get("config_version")                          # FAZ 06-C: dedektörün UYGULADIĞI yapılandırma sürümü
+        e["reported_version"] = rv if isinstance(rv, int) and not isinstance(rv, bool) and 0 < rv < 2**31 else None
     for cid in view["camera_ids"]:
         if camera_ok(cid):
             entries.setdefault(cid, {"camera_id": cid, "name": cid, "last_seen_at": None, "ingest": None})
+    return entries
+
+
+def _overlay_management(entries: dict, inv) -> dict:
+    """FAZ 06-C: yönetilen kameranın görünen adı, saha/bölümü ve istenen pasif durumu (envanterden, önbellekli)."""
+    for row in inv or []:
+        e = entries.get(row["id"])
+        if e is not None and row.get("managed"):
+            e.update(name=row["display_name"] or e["name"], site=row["site"], managed=True,
+                     disabled=not row["desired_enabled"])
     return entries
 
 
@@ -782,7 +795,8 @@ def _health_entries(ctx: AuthCtx, view: dict) -> tuple:
         if ctx.camera_ok(row["id"]):
             entries[row["id"]] = {"camera_id": row["id"], "name": row["name"], "last_seen_at": _iso(row["last_seen_at"]),
                                   "ingest": None}
-    return list(_live_entries(view, ctx.camera_ok, entries).values()), inv is not None
+    entries = _overlay_management(_live_entries(view, ctx.camera_ok, entries), inv)
+    return list(entries.values()), inv is not None
 
 
 def _health_report(ctx: AuthCtx) -> dict:
@@ -810,7 +824,8 @@ def _track_once(tracker=None, feed=None) -> None:
     tracker, feed = tracker or HEALTH_TRACKER, feed or SUP_FEED
     view = feed.view()
     now, now_wall = time.monotonic(), time.time()
-    rows = list(_live_entries(view, lambda cid: True, {}).values())
+    # FAZ 06-C: pasif kamera bilgisi önbellekli envanterden (en çok 30 sn'de bir tek sorgu; DB yoksa bilgi yok)
+    rows = list(_overlay_management(_live_entries(view, lambda cid: True, {}), _INVENTORY.get()).values())
     rep = camhealth.build(view, rows, now=now, now_wall=now_wall, technical=True,
                           ingest_stale_sec=HEALTH_INGEST_STALE_SEC)
     tracker.observe(rep, now, now_wall)
@@ -869,6 +884,305 @@ def health_alerts(ctx: AuthCtx = Depends(require("viewer"))):
     out["tracking"] = HEALTH_TRACK_SEC > 0
     out["poll_after_sec"] = 30
     return JSONResponse(out)
+
+
+# ---------------- FAZ 06-C: kamera yönetimi (istenen yapılandırma; kimlik bilgisi YOK) ----------------
+# Kayıtlı yapılandırma dedektöre otomatik UYGULANMAZ (canlı yeniden yükleme yok, uzaktan yeniden başlatma ucu yok):
+# dedektör bilgisayarında `camconfig.py sync` + dedektörün yeniden başlatılması gerekir (docs/DEPLOYMENT.md). Durum
+# PENDING / APPLIED / FAILED, dedektörün bildirdiği sürümden türetilir (camconf.config_state). Silme ucu yoktur.
+CAM_POLICY = camconf.Policy.from_env(os.environ)        # CAMERA_ALLOWED_NETWORKS boş -> bağlantı testi kapalı
+CAM_LIMITER = camconf.Limiter()
+CAM_REPORT_MAX_BYTES = 64 * 1024
+CAM_SYNC_REASON = re.compile(r"^[a-z0-9_]{1,40}$")
+
+
+class CameraCreateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    camera_id: str
+    name: str
+    site: Optional[str] = None
+    scheme: str = "rtsp"
+    host: str
+    port: Optional[int] = None
+    path: str = "/"
+    credential_required: bool = True
+    enabled: bool = True
+
+
+class CameraUpdateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_revision: int = Field(ge=1)
+    name: Optional[str] = None
+    site: Optional[str] = None
+    clear_site: bool = False
+    scheme: Optional[str] = None
+    host: Optional[str] = None
+    port: Optional[int] = None
+    path: Optional[str] = None
+    credential_required: Optional[bool] = None
+
+
+class CameraStateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_revision: int = Field(ge=1)
+
+
+class CameraTestIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    camera_id: Optional[str] = None
+    scheme: Optional[str] = None
+    host: Optional[str] = None
+    port: Optional[int] = None
+    path: Optional[str] = None
+
+
+def _invalid(exc: camconf.Invalid):
+    """Doğrulama hatası: alan + Türkçe mesaj; kullanıcı girdisi (olası parola) yanıta GERİ YAZILMAZ."""
+    _http_error(422, [{"loc": ["body", exc.field], "msg": exc.message, "type": "value_error"}])
+
+
+def _cam_write(fn, *args):
+    try:
+        with get_session() as s, s.begin():
+            return fn(s, *args)
+    except camconfigs.Duplicate as exc:
+        _http_error(409, "Bu kamera zaten yönetiliyor." if exc.kind == "managed" else
+                    "Aynı kaynak (adres, port, yol) başka bir kamerada tanımlı: yinelenen kamera.")
+    except camconfigs.Conflict as exc:
+        raise HTTPException(status_code=409, detail={"message": "Kamera başka bir yönetici tarafından değiştirildi; "
+                                                                "güncel hâli yükleyip yeniden deneyin.",
+                                                     "current_revision": exc.current_revision}) from None
+    except LookupError:
+        _http_error(404, "bulunamadı")
+    except (SQLAlchemyError, RuntimeError) as exc:
+        _db_failure(exc)
+    finally:
+        _INVENTORY.at = -1e9                                    # sağlık/izleyici yeni adı ve pasif bilgisini görsün
+
+
+def _cam_items(ctx: AuthCtx) -> list:
+    view = SUP_FEED.view()
+    entries, _ = _health_entries(ctx, view)
+    by_entry = {e["camera_id"]: e for e in entries}
+    rep = camhealth.build(view, entries, now=time.monotonic(), now_wall=time.time(), technical=False,
+                          ingest_stale_sec=HEALTH_INGEST_STALE_SEC)
+    configs = {k: v for k, v in _read(camconfigs.all_configs).items() if ctx.camera_ok(k)}
+    admin, now = ctx.at_least("admin"), time.monotonic()
+    out = []
+    for h in rep["cameras"]:
+        cid, cfg = h["camera_id"], configs.get(h["camera_id"])
+        e = by_entry.get(cid) or {}
+        ing = e.get("ingest") or {}
+        fresh = ing.get("mono") is not None and now - ing["mono"] <= HEALTH_INGEST_STALE_SEC
+        st = camconf.config_state(cfg, {"reported_version": e.get("reported_version"), "fresh": fresh,
+                                        "health_state": h["state"], "health_reason": h["reason"]})
+        item = {"camera_id": cid, "name": h["name"], "site": cfg["site"] if cfg else None, "managed": cfg is not None,
+                "desired_enabled": cfg["desired_enabled"] if cfg else True, "config": st,
+                "health": {"state": h["state"], "reason": h["reason"], "freshness": h["freshness"]},
+                "config_updated_at": _iso(cfg["updated_at"]) if cfg else None,
+                "last_test": {"at": _iso(cfg["test_at"]), "result": cfg["test_result"]}
+                if cfg and cfg["test_at"] else None}
+        if admin and cfg:
+            item.update(source={"scheme": cfg["source_scheme"], "host": cfg["source_host"],
+                                "port": cfg["source_port"], "path": cfg["source_path"]},
+                        credential_required=cfg["credential_required"], config_version=cfg["config_version"],
+                        revision=cfg["revision"], reported_version=e.get("reported_version"),
+                        sync={"version": cfg["sync_version"], "result": cfg["sync_result"],
+                              "reason": cfg["sync_reason"], "at": _iso(cfg["sync_at"])})
+        out.append(item)
+    return out
+
+
+@app.get("/api/cameras")
+def cameras_list(ctx: AuthCtx = Depends(require("viewer"))):
+    """Yetkili kameraların envanteri: ad, saha, yönetim/etkinlik isteği, yapılandırma uygulama durumu, gerçek sağlık.
+    Kaynak adresi ve sürüm ayrıntısı yalnız admin'e; kimlik bilgisi hiçbir role (sistemde yoktur)."""
+    return JSONResponse({"cameras": _cam_items(ctx), "can_manage": ctx.at_least("admin"),
+                         "connection_test": "enabled" if CAM_POLICY.configured else "not_configured",
+                         "generated_at": _iso(datetime.now(timezone.utc))})
+
+
+@app.get("/api/cameras/{camera_id}")
+def camera_detail(camera_id: str, ctx: AuthCtx = Depends(require("viewer"))):
+    if not camhealth.CAMERA_ID.match(camera_id) or not ctx.camera_ok(camera_id):
+        raise HTTPException(status_code=404, detail="bulunamadı")
+    item = next((c for c in _cam_items(ctx) if c["camera_id"] == camera_id), None)
+    if item is None:
+        raise HTTPException(status_code=404, detail="bulunamadı")
+    return JSONResponse(item)
+
+
+def _audit_cam(request, ctx, event, cid, reason, changes=None, version=None):
+    security.audit(event, "success", conn=request, user_id=ctx.user_id,
+                   detail={"camera_id": cid, "reason": reason, "changes": changes, "version": version})
+
+
+@app.post("/api/cameras", status_code=201)
+def camera_create(body: CameraCreateIn, request: Request, ctx: AuthCtx = Depends(require_csrf("admin"))):
+    """Yeni kamera veya .env ile tanımlı mevcut kamerayı aynı kimlikle yönetime alma (geçmiş kayıtlar korunur)."""
+    try:
+        cid = camconf.camera_id(body.camera_id)
+        src = camconf.source(body.scheme, body.host, body.port, body.path)
+        fields = {"display_name": camconf.display_name(body.name), "site": camconf.site(body.site),
+                  "source_scheme": src["scheme"], "source_host": src["host"], "source_port": src["port"],
+                  "source_path": src["path"], "credential_required": body.credential_required,
+                  "desired_enabled": body.enabled}
+    except camconf.Invalid as exc:
+        _invalid(exc)
+    if not ctx.camera_ok(cid):
+        security.deny(request, 403, "camera_scope", ctx, required="admin")
+    row = _cam_write(camconfigs.create, cid, fields, ctx.user_id)
+    _audit_cam(request, ctx, "camera_config", cid, "create", sorted(fields), row["config_version"])
+    return JSONResponse(next(c for c in _cam_items(ctx) if c["camera_id"] == cid), status_code=201)
+
+
+def _managed_or_404(ctx: AuthCtx, camera_id: str) -> dict:
+    if not camhealth.CAMERA_ID.match(camera_id) or not ctx.camera_ok(camera_id):
+        raise HTTPException(status_code=404, detail="bulunamadı")
+    cfg = _read(camconfigs.get, camera_id)
+    if cfg is None:
+        raise HTTPException(status_code=404, detail="bulunamadı")
+    return cfg
+
+
+@app.patch("/api/cameras/{camera_id}")
+def camera_update(camera_id: str, body: CameraUpdateIn, request: Request,
+                  ctx: AuthCtx = Depends(require_csrf("admin"))):
+    cfg = _managed_or_404(ctx, camera_id)
+    try:
+        changes = {}
+        if body.name is not None:
+            changes["display_name"] = camconf.display_name(body.name)
+        if body.clear_site:
+            changes["site"] = None
+        elif body.site is not None:
+            changes["site"] = camconf.site(body.site)
+        if any(v is not None for v in (body.scheme, body.host, body.port, body.path)):
+            scheme = body.scheme if body.scheme is not None else cfg["source_scheme"]
+            src = camconf.source(scheme, body.host if body.host is not None else cfg["source_host"],
+                                 body.port if body.port is not None else
+                                 (cfg["source_port"] if scheme == cfg["source_scheme"] else None),
+                                 body.path if body.path is not None else cfg["source_path"])
+            changes.update(source_scheme=src["scheme"], source_host=src["host"], source_port=src["port"],
+                           source_path=src["path"])
+        if body.credential_required is not None:
+            changes["credential_required"] = body.credential_required
+    except camconf.Invalid as exc:
+        _invalid(exc)
+    row, changed = _cam_write(camconfigs.update_config, camera_id, body.expected_revision, changes, ctx.user_id)
+    if changed:
+        _audit_cam(request, ctx, "camera_config", camera_id, "update", sorted(changed), row["config_version"])
+    return JSONResponse(next(c for c in _cam_items(ctx) if c["camera_id"] == camera_id))
+
+
+def _set_enabled(camera_id: str, body: CameraStateIn, request: Request, ctx: AuthCtx, enabled: bool):
+    _managed_or_404(ctx, camera_id)
+    row, changed = _cam_write(camconfigs.update_config, camera_id, body.expected_revision,
+                              {"desired_enabled": enabled}, ctx.user_id)
+    if changed:
+        _audit_cam(request, ctx, "camera_config", camera_id, "enable" if enabled else "disable",
+                   ["desired_enabled"], row["config_version"])
+    return JSONResponse(next(c for c in _cam_items(ctx) if c["camera_id"] == camera_id))
+
+
+@app.post("/api/cameras/{camera_id}/enable")
+def camera_enable(camera_id: str, body: CameraStateIn, request: Request,
+                  ctx: AuthCtx = Depends(require_csrf("admin"))):
+    return _set_enabled(camera_id, body, request, ctx, True)
+
+
+@app.post("/api/cameras/{camera_id}/disable")
+def camera_disable(camera_id: str, body: CameraStateIn, request: Request,
+                   ctx: AuthCtx = Depends(require_csrf("admin"))):
+    """Pasifleştirme İSTEĞİ: geçmiş olaylar, snapshot'lar, bekleyen outbox ve kamera yetkileri DEĞİŞMEZ."""
+    return _set_enabled(camera_id, body, request, ctx, False)
+
+
+@app.post("/api/cameras/test")
+def camera_test(body: CameraTestIn, request: Request, ctx: AuthCtx = Depends(require_csrf("admin"))):
+    """Kimlik bilgisiz RTSP bağlantı testi (dashboard container ağından; SSRF korumalı, sınırlı). Kayıtlı kamera
+    (camera_id) veya kaydedilmemiş form değerleri sınanabilir. Başarı yalnız 'RTSP sunucusu bu adresten yanıt verdi'
+    demektir; görüntü akışı ve parola doğrulanmaz."""
+    cid = None
+    try:
+        if body.camera_id is not None:
+            cfg = _managed_or_404(ctx, body.camera_id)
+            cid = body.camera_id
+            src = {"scheme": cfg["source_scheme"], "host": cfg["source_host"], "port": cfg["source_port"],
+                   "path": cfg["source_path"]}
+        else:
+            src = camconf.source(body.scheme or "rtsp", body.host, body.port, body.path)
+    except camconf.Invalid as exc:
+        _invalid(exc)
+    if not CAM_LIMITER.acquire(ctx.user_id):
+        raise HTTPException(status_code=429, detail="Çok sık bağlantı testi; bir dakika sonra yeniden deneyin.")
+    try:
+        res = camconf.probe(src, CAM_POLICY)
+    finally:
+        CAM_LIMITER.release()
+    if cid is not None:
+        try:
+            with get_session() as s, s.begin():
+                camconfigs.record_test(s, cid, res["result"])
+        except (SQLAlchemyError, RuntimeError):
+            pass
+    security.audit("camera_test", "success", conn=request, user_id=ctx.user_id,
+                   detail={"camera_id": cid, "reason": res["result"]})
+    return JSONResponse({**res, "camera_id": cid})
+
+
+# Dedektör bilgisayarı (camconfig.py) için makine uçları: INGEST_TOKEN (middleware gövdeden ÖNCE denetler + _auth).
+def _require_token_configured():
+    if not any((INGEST_TOKEN, INGEST_TOKEN_NEXT)):
+        _http_error(403, "INGEST_TOKEN yapılandırılmamış: kamera yapılandırması kimliksiz paylaşılmaz")
+
+
+@app.get("/ingest/cameras/config")
+def ingest_camera_config(request: Request, x_token: Optional[str] = Header(None)):
+    """İstenen yapılandırma (yalnız yönetilen kameralar; kimlik bilgisi YOK — sistemde bulunmaz)."""
+    _auth(x_token, request)
+    _require_token_configured()
+    rows = _read(camconfigs.all_configs)
+    return {"schema": "ppe.camera-config/1", "generated_at": _iso(datetime.now(timezone.utc)), "cameras": [
+        {"camera_id": r["camera_id"], "name": r["display_name"], "scheme": r["source_scheme"], "host": r["source_host"],
+         "port": r["source_port"], "path": r["source_path"], "enabled": r["desired_enabled"],
+         "credential_required": r["credential_required"], "config_version": r["config_version"]}
+        for _, r in sorted(rows.items())]}
+
+
+@app.post("/ingest/cameras/report")
+async def ingest_camera_report(request: Request, x_token: Optional[str] = Header(None)):
+    """`camconfig.py sync` sonucu (staged / failed). Sıkı doğrulama; bilinmeyen kamera ve eski/gelecek sürüm yok sayılır."""
+    await run_in_threadpool(_auth, x_token, request)
+    _require_token_configured()
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > CAM_REPORT_MAX_BYTES:
+            _http_error(413, "rapor çok büyük")
+    try:
+        raw = json.loads(bytes(body).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        _http_error(422, "geçersiz JSON")
+    cams = raw.get("cameras") if isinstance(raw, dict) else None
+    if not isinstance(raw, dict) or raw.get("schema") != "ppe.camera-config-report/1" or not isinstance(cams, dict) \
+            or len(cams) > 256:
+        _http_error(422, "geçersiz rapor")
+    items = []
+    for cid, r in cams.items():
+        ver = r.get("version") if isinstance(r, dict) else None
+        reason = r.get("reason") if isinstance(r, dict) else None
+        if not camhealth.CAMERA_ID.match(str(cid)) or isinstance(ver, bool) or not isinstance(ver, int) \
+                or not 1 <= ver < 2**31 or r.get("result") not in ("staged", "failed") \
+                or (reason is not None and not (isinstance(reason, str) and CAM_SYNC_REASON.match(reason))) \
+                or (r["result"] == "failed") != (reason is not None):
+            _http_error(422, "geçersiz rapor")
+        items.append((cid, ver, r["result"], reason))
+
+    def apply(s):
+        return sum(camconfigs.record_sync(s, *it) for it in items)
+    updated = await run_in_threadpool(_cam_write, apply)
+    return {"ok": True, "updated": updated, "ignored": len(items) - updated}
 
 
 @app.get("/healthz")

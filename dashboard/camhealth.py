@@ -73,7 +73,7 @@ CATEGORIES = ("camera_unreachable", "no_signal", "frozen", "stalled", "lagging",
               "restart_suppressed", "insufficient_memory", "restart_limit_reached", "configuration", "start_failed",
               "model_unavailable", "outbox_unavailable", "instance_conflict", "camera_lock_unavailable", "starting",
               "stopped", "analysis_ended", "no_recent_data", "no_data", "health_not_reported", "invalid_telemetry",
-              "clock_skew", "not_configured", "other")
+              "clock_skew", "not_configured", "disabled", "other")
 
 
 class InvalidTelemetry(ValueError):
@@ -581,12 +581,18 @@ def supervisor_block(view: dict, now_wall: float, technical: bool) -> dict:
 
 def build(view: dict, cameras: list, *, now: float, now_wall: float, technical: bool,
           ingest_stale_sec: float) -> dict:
-    """cameras: [{camera_id, name, last_seen_at, ingest}] (çağıran KAPSAMA GÖRE süzmüş olmalı)."""
+    """cameras: [{camera_id, name, last_seen_at, ingest, site?, managed?, disabled?}] (çağıran KAPSAMA GÖRE süzmüş
+    olmalı). FAZ 06-C: yönetimden pasifleştirilmiş kamera güncel veri göndermiyorsa UNKNOWN/'disabled' (Pasif) olur —
+    'Bağlantı yok' ile karışmaz, uyarı üretmez. Pasif istendiği hâlde hâlâ veri gönderiyorsa (henüz uygulanmadı) gerçek
+    durumu gösterilir; desired_enabled=false ayrıca bildirilir."""
     rows = []
     for c in cameras:
         r = evaluate_camera(c["camera_id"], view, c.get("ingest"), now, ingest_stale_sec)
+        if c.get("disabled") and r["freshness"] != "fresh":
+            r.update(state="UNKNOWN", reason="disabled")
         row = {"camera_id": c["camera_id"], "name": c.get("name") or c["camera_id"],
-               "last_seen_at": c.get("last_seen_at"), **r,
+               "last_seen_at": c.get("last_seen_at"), "site": c.get("site"), "managed": bool(c.get("managed")),
+               "desired_enabled": not c.get("disabled"), **r,
                "signal_at": _iso_ago(now_wall, r["signal_age_sec"]),
                "last_frame_at": _iso_ago(now_wall, r["last_frame_age_sec"]),
                "last_restart_at": _iso_ago(now_wall, r["last_restart_age_sec"]),
@@ -609,7 +615,7 @@ DEFAULT_RULES = {"FATAL": ("critical", 0.0), "DISCONNECTED": ("warning", 60.0), 
 # Uyarı gerektirmeyen nedenler: bilinçli durdurma / bitmiş analiz / hiç veri gelmemiş envanter kaydı / başlatılıyor
 # (uzarsa RESTARTING kuralı yine yakalar — 'starting' burada YOK). supervisor_unavailable kamera düzeyinde susturulur:
 # aynı nedeni tek bir süreç gözetimi uyarısı taşır (uyarı yağmuru yok).
-QUIET_REASONS = {"stopped", "analysis_ended", "no_data", "not_configured"}
+QUIET_REASONS = {"stopped", "analysis_ended", "no_data", "not_configured", "disabled"}
 CAMERA_QUIET_REASONS = QUIET_REASONS | {"supervisor_unavailable"}
 SUPERVISOR = "__supervisor__"
 
@@ -648,6 +654,7 @@ class HealthTracker:
                 # süreç düzeyindeki sorunu (dedektör çalışmıyor / supervisor bilgisi yok) supervisor uyarısı taşır
                 covered = sup_alerting and (tech.get("state") == "detector_not_running"
                                             or (r["source"] == "supervisor" and r["freshness"] != "fresh"))
+                covered = covered or r.get("desired_enabled") is False   # FAZ 06-C: pasif kamera uyarı üretmez
                 self._update(r["camera_id"], r["name"], r["state"], r["reason"], covered, CAMERA_QUIET_REASONS,
                              now, now_wall)
             st = self.stats

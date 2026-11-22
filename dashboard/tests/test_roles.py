@@ -116,7 +116,7 @@ def test_existing_install_ownership_transfer_and_migrator_ddl(scratch_db):
     command.upgrade(alembic_cfg(mig), "head")
     with psycopg_conn(mig) as c:
         assert roles.grants(c, app=APP_ROLE) is True                    # sahip olarak yeniden yetki
-        assert c.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0007"
+        assert c.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0008"
 
     app = url_for(scratch_db, APP_ROLE)
     with psycopg_conn(app) as c:                                        # veri korunmuş, yeni sütun yazılabilir
