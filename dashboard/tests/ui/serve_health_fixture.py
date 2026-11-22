@@ -134,7 +134,10 @@ def main():
     stop = threading.Event()
     threading.Thread(target=supervisor_writer, args=(stop,), daemon=True).start()
     env = dict(os.environ, DATABASE_URL=url, DATA_DIR=data_dir, ACTIVE_WINDOW_SEC="3600", INGEST_TOKEN="",
-               SUPERVISOR_HEALTH_FILE=EXPORT, SUPERVISOR_HEALTH_STALE_SEC="4", SUPERVISOR_HEALTH_POLL_SEC="0.5")
+               SUPERVISOR_HEALTH_FILE=EXPORT, SUPERVISOR_HEALTH_STALE_SEC="4", SUPERVISOR_HEALTH_POLL_SEC="0.5",
+               # FAZ 06-B: izleyici açık, bekleme süreleri test için kısa (üretim: 60 / 300 sn)
+               HEALTH_TRACK_SEC="0.5", HEALTH_ALERT_DISCONNECTED_SEC="3", HEALTH_ALERT_UNKNOWN_SEC="3",
+               HEALTH_ALERT_DEGRADED_SEC="6", HEALTH_ALERT_RESTARTING_SEC="6")
     proc = subprocess.Popen([sys.executable, "-m", "uvicorn", "app:app", "--host", "0.0.0.0", "--port", str(PORT),
                              "--log-level", "warning"], env=env)
     base = f"http://127.0.0.1:{PORT}"

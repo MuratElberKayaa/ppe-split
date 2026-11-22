@@ -112,6 +112,12 @@ cd ..; docker compose -f docker-compose.yml -f docker-compose.observability.yml 
   (`SUPERVISOR_HEALTH_MAX_SKEW_SEC`). Yalnız aynı bilgisayardaki supervisor için geçerlidir (ağ üzerinden aktarım yok).
 - Geri almak: `-f docker-compose.observability.yml` olmadan `up -d`. Ayrıntı:
   `docs/productization/PHASE_06A_CAMERA_OBSERVABILITY_REPORT.md`.
+- **Panel içi uyarılar ve durum geçmişi (FAZ 06-B):** dashboard arka planda 2 sn'de bir tüm kameraları değerlendirir;
+  "Müdahale gerekli" hemen, "Bağlantı yok" / "Bilgi alınamıyor" 60 sn, "Analiz sorunlu" / "Yeniden başlatılıyor" 300 sn
+  sürerse uyarı açar (sekme rozeti + üst şerit; e-posta/dış kanal YOK). Süreler: `HEALTH_ALERT_<DURUM>_SEC`
+  (ör. `HEALTH_ALERT_DISCONNECTED_SEC=120`); izleyiciyi kapatmak: `HEALTH_TRACK_SEC=0`. Geçmiş ve uyarılar yalnız
+  bellektedir (dashboard yeniden başlayınca sıfırlanır, DB'ye yazılmaz). "Gördüm" uyarıyı yalnız o tarayıcıda susturur.
+  Ayrıntı: `docs/productization/PHASE_06B_CAMERA_ALERTS_REPORT.md`.
 
 ## Kamera kimliği
 

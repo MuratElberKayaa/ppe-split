@@ -32,12 +32,17 @@ API durumları: HEALTHY, DEGRADED, DISCONNECTED, RESTARTING, FATAL, UNKNOWN. Kur
     gösterilir; tersi (ingest iyi, supervisor sorun) hiçbir zaman iyileştirmez.
   - Supervisor yapılandırılmış ama bilgisi alınamıyorsa ingest'e göre sağlıklı kamera DEGRADED
     (supervisor_unavailable) gösterilir: otomatik kurtarmanın çalıştığı doğrulanamaz.
-  - Bilinmeyen hiçbir şey HEALTHY'ye eşlenmez."""
+  - Bilinmeyen hiçbir şey HEALTHY'ye eşlenmez.
+
+FAZ 06-B: HealthTracker — durum geçişleri (kamera başına sınırlı geçmiş) ve panel içi uyarılar (bekleme süreli kurallar,
+epizot başına tek uyarı, bilgi kaybı çözüm sayılmaz, süreç düzeyi sorun tek supervisor uyarısı). Bkz. sınıf açıklaması."""
 import calendar
 import json
 import re
+import secrets
 import threading
 import time
+from collections import deque
 from datetime import datetime, timezone
 
 STATES = ("HEALTHY", "DEGRADED", "DISCONNECTED", "RESTARTING", "FATAL", "UNKNOWN")
@@ -595,3 +600,137 @@ def build(view: dict, cameras: list, *, now: float, now_wall: float, technical: 
         counts[r["state"]] += 1
     return {"generated_at": _iso_ago(now_wall, 0.0), "supervisor": supervisor_block(view, now_wall, technical),
             "cameras": rows, "counts": counts}
+
+
+# ---------------------------------------------------------------- FAZ 06-B: durum geçmişi ve panel içi uyarılar
+# Durum -> (önem, en az süre sn). Süre dolmadan kapanan kısa kesintiler uyarı üretmez (geçmişte görünür).
+DEFAULT_RULES = {"FATAL": ("critical", 0.0), "DISCONNECTED": ("warning", 60.0), "UNKNOWN": ("warning", 60.0),
+                 "RESTARTING": ("warning", 300.0), "DEGRADED": ("warning", 300.0)}
+# Uyarı gerektirmeyen nedenler: bilinçli durdurma / bitmiş analiz / hiç veri gelmemiş envanter kaydı / başlatılıyor
+# (uzarsa RESTARTING kuralı yine yakalar — 'starting' burada YOK). supervisor_unavailable kamera düzeyinde susturulur:
+# aynı nedeni tek bir süreç gözetimi uyarısı taşır (uyarı yağmuru yok).
+QUIET_REASONS = {"stopped", "analysis_ended", "no_data", "not_configured"}
+CAMERA_QUIET_REASONS = QUIET_REASONS | {"supervisor_unavailable"}
+SUPERVISOR = "__supervisor__"
+
+
+class HealthTracker:
+    """Kullanıcıdan bağımsız, arka planda (app._track_loop) beslenen durum makinesi. Yalnız bellekte ve SINIRLI:
+    varlık başına son `history_per_entity` geçiş, en çok `max_entities` varlık, toplam `alerts_max` uyarı kaydı.
+    Dashboard yeniden başlayınca sıfırlanır (tracking_since). DB'ye yazmaz.
+
+    Uyarı = bir durum epizodu: kural süresi dolunca açılır, varlık başka BİLİNEN bir duruma geçince çözülür. Bilgi
+    kaybı (UNKNOWN'a geçiş) çözüm sayılmaz: açık uyarı sürer (ör. 'denemeler tükendi' ardından supervisor susarsa).
+    Varlık başına en çok bir açık uyarı."""
+
+    def __init__(self, rules=None, *, history_per_entity: int = 50, max_entities: int = 512, alerts_max: int = 200,
+                 started_wall: float | None = None):
+        self.rules = dict(DEFAULT_RULES if rules is None else rules)
+        self.history_per_entity, self.max_entities = history_per_entity, max_entities
+        self.ents: dict = {}
+        self.alerts: deque = deque(maxlen=alerts_max)
+        self.lock = threading.Lock()
+        self.started_wall = time.time() if started_wall is None else started_wall
+        self.stats = {"observations": 0, "last_observe_ms": None, "max_observe_ms": 0.0, "dropped_entities": 0,
+                      "alerts_opened": 0}
+
+    # ------------------------------------------------ besleme
+    def observe(self, report: dict, now: float, now_wall: float) -> None:
+        t0 = time.perf_counter()
+        sup = report["supervisor"]
+        sup_alerting = sup["freshness"] != "disabled" and sup["state"] != "HEALTHY"
+        with self.lock:
+            if sup["freshness"] != "disabled":
+                self._update(SUPERVISOR, "Dedektör süreç gözetimi", sup["state"], sup["reason"], False, QUIET_REASONS,
+                             now, now_wall)
+            for r in report["cameras"]:
+                tech = (r.get("technical") or {}).get("supervisor") or {}
+                # süreç düzeyindeki sorunu (dedektör çalışmıyor / supervisor bilgisi yok) supervisor uyarısı taşır
+                covered = sup_alerting and (tech.get("state") == "detector_not_running"
+                                            or (r["source"] == "supervisor" and r["freshness"] != "fresh"))
+                self._update(r["camera_id"], r["name"], r["state"], r["reason"], covered, CAMERA_QUIET_REASONS,
+                             now, now_wall)
+            st = self.stats
+            st["observations"] += 1
+            st["last_observe_ms"] = round((time.perf_counter() - t0) * 1e3, 3)
+            st["max_observe_ms"] = max(st["max_observe_ms"], st["last_observe_ms"])
+
+    def _update(self, key, name, state, reason, covered, quiet, now, now_wall) -> None:
+        e = self.ents.get(key)
+        if e is None:
+            if key != SUPERVISOR and len(self.ents) - (SUPERVISOR in self.ents) >= self.max_entities:
+                self.stats["dropped_entities"] += 1                  # sınır yalnız kameralar için
+                return
+            e = self.ents[key] = {"state": state, "reason": reason, "since": now, "since_wall": now_wall,
+                                  "name": name, "alert": None, "history": deque(maxlen=self.history_per_entity)}
+            e["history"].append({"at": _iso_ago(now_wall, 0.0), "state": state, "reason": reason, "prev_state": None,
+                                 "prev_duration_sec": None})
+        elif e["state"] != state:
+            e["history"].append({"at": _iso_ago(now_wall, 0.0), "state": state, "reason": reason,
+                                 "prev_state": e["state"], "prev_duration_sec": round(now - e["since"], 1)})
+            a = e["alert"]
+            if a is not None and state != "UNKNOWN" and state != a["state"]:
+                a.update(resolved_at=now_wall, resolved_state=state)          # kanıtlı yeni durum: çözüldü
+                e["alert"] = None
+            e.update(state=state, reason=reason, since=now, since_wall=now_wall)
+        else:
+            e["reason"] = reason                                              # neden değişimi geçmiş kaydı açmaz
+        e["name"] = name
+        if e["alert"] is not None:
+            return
+        rule = self.rules.get(state)
+        if rule is None or covered or reason in quiet or now - e["since"] < rule[1]:
+            return
+        a = {"id": secrets.token_hex(8), "camera_id": None if key == SUPERVISOR else key,
+             "scope": "supervisor" if key == SUPERVISOR else "camera", "severity": rule[0], "state": state,
+             "reason": reason, "started_wall": e["since_wall"], "raised_wall": now_wall, "resolved_at": None,
+             "resolved_state": None}
+        e["alert"] = a
+        self.alerts.append(a)
+        self.stats["alerts_opened"] += 1
+
+    # ------------------------------------------------ okuma (kapsam çağırandan)
+    def _alert_out(self, a, now_wall) -> dict:
+        e = self.ents.get(a["camera_id"] or SUPERVISOR) or {}
+        end = a["resolved_at"] or now_wall
+        return {"id": a["id"], "scope": a["scope"], "camera_id": a["camera_id"], "name": e.get("name"),
+                "severity": a["severity"], "state": a["state"], "reason": a["reason"],
+                "current_state": e.get("state") if a["resolved_at"] is None else None,
+                "started_at": _iso_ago(a["started_wall"], 0.0), "raised_at": _iso_ago(a["raised_wall"], 0.0),
+                "resolved_at": _iso_ago(a["resolved_at"], 0.0) if a["resolved_at"] else None,
+                "resolved_state": a["resolved_state"], "duration_sec": round(max(0.0, end - a["started_wall"]), 1)}
+
+    def alerts_view(self, camera_ok, now_wall: float, recent_sec: float = 86400.0, recent_max: int = 50) -> dict:
+        def visible(a):
+            return a["camera_id"] is None or camera_ok(a["camera_id"])
+        with self.lock:
+            # açık uyarılar varlıklardan (sınırlı kayıt listesinden taşsalar bile kaybolmaz)
+            open_ = [self._alert_out(e["alert"], now_wall) for e in self.ents.values()
+                     if e["alert"] is not None and visible(e["alert"])]
+            vis = [a for a in self.alerts if visible(a)]
+            recent = [self._alert_out(a, now_wall) for a in reversed(vis)
+                      if a["resolved_at"] is not None and now_wall - a["resolved_at"] <= recent_sec][:recent_max]
+        open_.sort(key=lambda a: (a["severity"] != "critical", a["started_at"]))
+        return {"open": open_, "recent": recent, "tracking_since": _iso_ago(self.started_wall, 0.0),
+                "counts": {"open": len(open_), "critical": sum(a["severity"] == "critical" for a in open_)}}
+
+    def open_alert(self, key, now_wall: float | None = None) -> dict | None:
+        now_wall = time.time() if now_wall is None else now_wall
+        with self.lock:
+            a = (self.ents.get(key) or {}).get("alert")
+            return None if a is None else {"id": a["id"], "severity": a["severity"], "state": a["state"],
+                                           "reason": a["reason"], "raised_at": _iso_ago(a["raised_wall"], 0.0),
+                                           "started_at": _iso_ago(a["started_wall"], 0.0),
+                                           "duration_sec": round(max(0.0, now_wall - a["started_wall"]), 1)}
+
+    def history(self, key) -> list:
+        with self.lock:
+            e = self.ents.get(key)
+            return list(reversed(e["history"])) if e else []
+
+    def stats_view(self) -> dict:
+        with self.lock:
+            return {**self.stats, "entities": len(self.ents), "cameras": len(self.ents) - (SUPERVISOR in self.ents),
+                    "history_entries": sum(len(e["history"]) for e in self.ents.values()),
+                    "alerts_stored": len(self.alerts),
+                    "alerts_open": sum(e["alert"] is not None for e in self.ents.values())}

@@ -157,8 +157,62 @@ await check("Gizli bilgi: sayfada kaynak adresi/parola yok", async () => {
   const html = await ev(`return document.getElementById("view-health").innerHTML;`);
   assert(!/rtsp|UiS3cret|10\.9\.9\.9/.test(html), "sızıntı");
 });
+// ---------------------------------------------------------------- FAZ 06-B uyarılar ve geçmiş
+const alertItems = () => ev(`return [...document.querySelectorAll("#hlAlerts .al-item")].map(li => ({ id: li.dataset.alert,
+  sev: li.querySelector(".sev").textContent, txt: li.querySelector(".al-txt").textContent, seen: li.classList.contains("seen") }));`);
+await check("Uyarılar (06-B): 4 açık uyarı, kritik önce; kısa kesinti kuralları; kartta uyarı satırı", async () => {
+  for (let i = 0; i < 8; i++) {                                   // bekleme süresi (6 sn) + yoklama
+    await ev(`document.getElementById("hlRefresh").click(); return true;`);
+    await sleep(1500);
+    if ((await alertItems()).length === 4) break;
+  }
+  const items = await alertItems();
+  assert(items.length === 4, JSON.stringify(items));
+  assert(items[0].sev === "Kritik" && items[0].txt.startsWith("cam_fatal: Denemeler tükendi"), JSON.stringify(items[0]));
+  const txt = items.map(i => i.txt).join(" | ");
+  assert(txt.includes("Otopark girişi: Bağlantı yok") && txt.includes("Depo: Analiz sorunlu") &&
+         txt.includes("cam_rst: Yeniden başlatılıyor") && !txt.includes("Giriş kapısı") && !txt.includes("cam_unk"), txt);
+  const line = await ev(`return document.querySelector('#hlList .hl-card[data-camera="cam_fatal"] .hl-alert')?.textContent;`);
+  assert(line && line.startsWith("Kritik uyarı açık: Denemeler tükendi"), line);
+  await shot("08_uyarilar");
+});
+await check("Sekme rozeti + üst şerit başka ekranda; sağlık ekranında şerit yok", async () => {
+  const onHealth = await ev(`return document.getElementById("alertBar").hidden;`);
+  await ev(`document.getElementById("tab-history").click(); return true;`);
+  await waitFor(`!document.getElementById("alertBar").hidden`);
+  const s = await ev(`const b = document.getElementById("tabHealthBadge"), bar = document.getElementById("alertBar");
+    return { badge: b.textContent, crit: b.classList.contains("crit"), hidden: b.hidden, bar: bar.textContent,
+      barCrit: bar.classList.contains("crit"), aria: document.getElementById("tab-health").getAttribute("aria-label"),
+      role: bar.getAttribute("role") };`);
+  await shot("09_serit_gecmis_ekrani");
+  assert(onHealth && s.badge === "4" && s.crit && !s.hidden && s.barCrit && s.role === "status" &&
+         s.bar.includes("4 açık kamera uyarısı") && s.aria.includes("4 görülmemiş uyarı"), JSON.stringify(s));
+});
+await check("'Gördüm': şerit ve rozet susar, sayfa yenilense de kalıcı; uyarı listede 'Görüldü' olarak kalır", async () => {
+  await ev(`[...document.querySelectorAll("#alertBar button")].find(b => b.textContent.startsWith("Gördüm")).click(); return true;`);
+  await waitFor(`document.getElementById("alertBar").hidden && document.getElementById("tabHealthBadge").hidden`);
+  await go(BASE + "/#history");
+  await waitFor(`!document.getElementById("appTabs").hidden`);
+  await sleep(1500);
+  const s = await ev(`return { bar: document.getElementById("alertBar").hidden, badge: document.getElementById("tabHealthBadge").hidden };`);
+  await openHealth();
+  await waitFor(`document.querySelectorAll("#hlAlerts .al-item").length === 4`);
+  const items = await alertItems();
+  assert(s.bar && s.badge && items.every(i => i.seen), JSON.stringify({ s, items }));
+});
+await check("Durum geçmişi: kartta açılır, geçişleri gösterir, yenilemede açık kalır", async () => {
+  await ev(`document.querySelector('#hlList .hl-card[data-camera="cam_disc"] details.hl-hist').open = true; return true;`);
+  await waitFor(`document.querySelector('#hlList .hl-card[data-camera="cam_disc"] ol.hist li')`);
+  const t1 = await ev(`return document.querySelector('#hlList .hl-card[data-camera="cam_disc"] details.hl-hist').textContent;`);
+  await ev(`document.getElementById("hlRefresh").click(); return true;`);
+  await sleep(1500);
+  const s = await ev(`const d = document.querySelector('#hlList .hl-card[data-camera="cam_disc"] details.hl-hist');
+    return { open: d.open, items: d.querySelectorAll("ol.hist li").length };`);
+  await shot("10_durum_gecmisi");
+  assert(t1.includes("Bağlantı yok") && t1.includes("tarihinden") && s.open && s.items >= 1, JSON.stringify({ t1, s }));
+});
 await check("Sınırlı yoklama: ekran açıkken ~10 sn'de bir; başka sekmede istek yok", async () => {
-  await ev(`window.__hc = 0; const f = window.fetch; window.fetch = (u, o) => { if (String(u).startsWith("/api/health/")) window.__hc++; return f(u, o); }; return true;`);
+  await ev(`window.__hc = 0; const f = window.fetch; window.fetch = (u, o) => { if (String(u) === "/api/health/cameras") window.__hc++; return f(u, o); }; return true;`);
   await sleep(21000);
   const n1 = await ev(`return window.__hc;`);
   await ev(`document.getElementById("tab-history").click(); return true;`);
@@ -182,6 +236,18 @@ await check("Supervisor durunca eski 'Sağlıklı'/'FATAL' kullanılmıyor; geri
   assert(rst.includes("Son yeniden başlatmaBilinmiyor") && rst.includes("Eski (güncellenmiyor)"), rst);
   const sup = await ev(`return document.getElementById("hlSup").textContent;`);
   assert(sup.includes("güncel bilgi alınamıyor") && sup.includes("Veri: Eski"), sup);
+  // 06-B: tek süreç gözetimi uyarısı (kamera başına uyarı yağmuru yok); bilgi kaybı kritik uyarıyı kapatmaz
+  for (let i = 0; i < 8 && !(await alertItems()).some(a => a.txt.startsWith("Dedektör süreç gözetimi")); i++) {
+    await ev(`document.getElementById("hlRefresh").click(); return true;`);
+    await sleep(1500);
+  }
+  const al = await alertItems();
+  const badge = await ev(`return document.getElementById("tabHealthBadge").textContent;`);
+  assert(al.length === 5 && al.filter(a => !a.seen).length === 1 && badge === "1" &&
+         al.some(a => !a.seen && a.txt.startsWith("Dedektör süreç gözetimi: Bilgi alınamıyor")), JSON.stringify({ al, badge }));
+  assert(al.some(a => a.txt.startsWith("cam_fatal: Denemeler tükendi") && a.txt.includes("Şu an: Bilgi alınamıyor")),
+         JSON.stringify(al));
+  await shot("11_supervisor_uyarisi");
   await shot("02_supervisor_durdu");
   await ctrl("/resume");
   await sleep(3000);
@@ -201,7 +267,7 @@ await check("Koyu tema: rozet metinleri görünür kalıyor (beyaz metin / gri b
   await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "dark" }] });
   await sleep(300);
   await shot("04_koyu_tema");
-  const s = await ev(`return [...document.querySelectorAll("#hlList .hs")].map(b => getComputedStyle(b).color);`);
+  const s = await ev(`return [...document.querySelectorAll("#hlList .hl-top .hs")].map(b => getComputedStyle(b).color);`);
   await cdp("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
   assert(s.length === 6 && s.filter(c => c === "rgb(255, 255, 255)").length === 5, JSON.stringify(s));
 });
@@ -231,6 +297,11 @@ await check("Kullanıcı (supervisor rolü): yalnız yetkili iki kamera, teknik 
   const html = await ev(`return document.getElementById("view-health").innerHTML;`);
   assert(ids === "cam_disc,cam_ok" && list.every(c => !c.tech), ids);
   assert(!/cam_fatal|cam_rst|cam_deg|cam_unk|5e555e55|technical/.test(html), "kapsam dışı bilgi sızdı");
+  await waitFor(`document.querySelectorAll("#hlAlerts .al-item").length === 1`);
+  const al = await alertItems();
+  const badge = await ev(`return document.getElementById("tabHealthBadge").textContent;`);
+  assert(al[0].txt.startsWith("Otopark girişi: Bağlantı yok") && !al[0].seen && badge === "1",   // 'Gördüm' kullanıcıya özel
+         JSON.stringify({ al, badge }));
   await shot("06_kullanici");
   await logout();
 });
@@ -241,13 +312,19 @@ await check("İzleyici: yalnız tek kamera; canlı izleme sekmesi yok, sağlık 
   const s = await ev(`return { live: document.getElementById("tab-live").hidden, health: document.getElementById("tab-health").hidden,
     ids: [...document.querySelectorAll("#hlList .hl-card")].map(x => x.dataset.camera) };`);
   const api = await ev(`return (await fetch("/api/health/cameras/cam_fatal")).status;`);
-  assert(s.live && !s.health && s.ids.join() === "cam_ok" && api === 404, JSON.stringify({ ...s, api }));
+  const hist = await ev(`return (await fetch("/api/health/cameras/cam_fatal/history")).status;`);
+  const al = await ev(`return (await (await fetch("/api/health/alerts")).json()).open.length;`);
+  await waitFor(`document.querySelector("#hlAlerts")?.textContent.includes("Açık uyarı yok.")`);
+  assert(s.live && !s.health && s.ids.join() === "cam_ok" && api === 404 && hist === 404 && al === 0,
+         JSON.stringify({ ...s, api, hist, al }));
   await shot("07_izleyici");
   await logout();
 });
 await check("Çıkış: önceki kullanıcının sağlık verisi DOM'da kalmıyor, yoklama duruyor", async () => {
-  const s = await ev(`return { cards: document.querySelectorAll("#hlList .hl-card").length, sup: document.getElementById("hlSup").textContent };`);
-  assert(s.cards === 0 && s.sup === "", JSON.stringify(s));
+  const s = await ev(`return { cards: document.querySelectorAll("#hlList .hl-card").length, sup: document.getElementById("hlSup").textContent,
+    bar: document.getElementById("alertBar").hidden, badge: document.getElementById("tabHealthBadge").hidden,
+    alerts: document.getElementById("hlAlerts").childElementCount };`);
+  assert(s.cards === 0 && s.sup === "" && s.bar && s.badge && s.alerts === 0, JSON.stringify(s));
 });
 
 ws.close();

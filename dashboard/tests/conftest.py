@@ -20,6 +20,9 @@ from sqlalchemy.exc import IntegrityError
 
 ROOT = Path(__file__).resolve().parent.parent
 TEST_URL = os.getenv("TEST_DATABASE_URL", "")     # kullanılmadan önce tests/db_guard.py ile doğrulanır
+# FAZ 06-B: arka plan sağlık izleyicisi testlerde kapalı (gerçek saatle yarışmasın); testler app._track_once ile besler.
+# UI fixture'ları (tests.ui.*) bu modülü içe aktarır: izleyiciyi isteyen fixture HEALTH_TRACK_SEC'i açıkça verir.
+os.environ.setdefault("HEALTH_TRACK_SEC", "0")
 APP_ROLE, MIGRATOR_ROLE = "ppe_app_test", "ppe_migrator_test"
 ROLE_PASSWORDS = {APP_ROLE: secrets.token_urlsafe(24), MIGRATOR_ROLE: secrets.token_urlsafe(24)}
 

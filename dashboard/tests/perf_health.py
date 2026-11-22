@@ -68,4 +68,29 @@ def test_perf_health(api, monkeypatch):
         results[n] = {"admin_cached_ms": _q(cached), "viewer4_cached_ms": _q(vcached), "admin_inventory_miss_ms": _q(cold),
                       "admin_body_bytes": admin_bytes, "viewer4_body_bytes": viewer_bytes,
                       "admin_bytes_per_min_at_10s_poll": admin_bytes * 6}
+    # FAZ 06-B: arka plan izleyicisi (255 kamera) turu, uyarı/geçmiş uçları, dolu izleyicinin belleği
+    import tracemalloc
+    tracker = ch.HealthTracker({"FATAL": ("critical", 0.0), "DISCONNECTED": ("warning", 0.0)})
+    monkeypatch.setattr(app_module, "HEALTH_TRACKER", tracker)
+    turns = []
+    for _ in range(100):
+        t0 = time.perf_counter()
+        app_module._track_once()
+        turns.append((time.perf_counter() - t0) * 1e3)
+    al, al_bytes = _time(api, "/api/health/alerts", 200)
+    hist, _ = _time(api, f"/api/health/cameras/{ids[0]}/history", 50)
+    tracemalloc.start()
+    full = ch.HealthTracker(history_per_entity=50, max_entities=512, alerts_max=200)
+    for t in range(60):                                  # 512 kamera, her turda durum değişimi -> geçmiş ve uyarı dolu
+        rows = [{"camera_id": f"k{i:03d}", "name": f"Kamera {i}", "state": "FATAL" if t % 2 else "HEALTHY",
+                 "reason": "restart_limit_reached", "source": "ingest", "freshness": "fresh", "technical": {}}
+                for i in range(512)]
+        full.observe({"supervisor": {"state": "HEALTHY", "reason": None, "freshness": "fresh"}, "cameras": rows},
+                     float(t), 1.8e9 + t)
+    mem = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    results["tracker"] = {"track_once_255cams_ms": _q(turns), "alerts_api_ms": _q(al), "alerts_body_bytes": al_bytes,
+                          "history_api_ms": _q(hist), "full_tracker_512x50": full.stats_view(),
+                          "full_tracker_traced_mb": round(mem[0] / 2**20, 2),
+                          "full_tracker_observe_ms": full.stats["max_observe_ms"]}
     print("\nPERF_HEALTH " + json.dumps(results, indent=1))

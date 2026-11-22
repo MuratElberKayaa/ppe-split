@@ -56,6 +56,10 @@ WS_RECHECK_SEC = float(os.getenv("WS_RECHECK_SEC", 15))   # açık WebSocket'te 
 SUPERVISOR_HEALTH_FILE = os.getenv("SUPERVISOR_HEALTH_FILE", "").strip() or None
 HEALTH_INGEST_STALE_SEC = float(os.getenv("HEALTH_INGEST_STALE_SEC", 20))   # bu kadar kare gelmezse ingest bayat
 HEALTH_POLL_AFTER_SEC = 10                                                 # arayüz yoklama aralığı (sunucu önerisi)
+# FAZ 06-B: arka plan durum izleyicisi (geçmiş + panel içi uyarı). 0 = kapalı (testler elle besler).
+HEALTH_TRACK_SEC = float(os.getenv("HEALTH_TRACK_SEC", 2))
+HEALTH_ALERT_RULES = {st: (sev, float(os.getenv(f"HEALTH_ALERT_{st}_SEC", sec)))
+                      for st, (sev, sec) in camhealth.DEFAULT_RULES.items()}
 
 log = logging.getLogger("ppe.ingest")
 for _w in security.validate_config(tuple(t for t in (INGEST_TOKEN, INGEST_TOKEN_NEXT) if t)):
@@ -728,7 +732,7 @@ def ops_metrics(ctx: AuthCtx = Depends(require("admin"))):
             "cameras": cameras,
             "supervisor_health": {"freshness": v["freshness"], "age_sec": v["age_sec"], "confirmed": v["confirmed"],
                                   "invalid_reason": v["invalid_reason"], "clock_skew_sec": v["skew_sec"],
-                                  "feed": v["stats"]},
+                                  "feed": v["stats"], "tracker": HEALTH_TRACKER.stats_view()},
             "postgres": _DB_STATUS.get(), "snapshot_storage": _STORAGE.get(),
             "notes": ["sayaçlar dashboard süreci yeniden başlayınca sıfırlanır",
                       "track sayısı benzersiz kişi sayısı değildir; ANALIZ uygun sayılmaz"]}
@@ -750,18 +754,12 @@ def _inventory():
 _INVENTORY = ops.Cached(_inventory, ttl=30.0)
 
 
-def _health_entries(ctx: AuthCtx, view: dict) -> tuple:
-    """Kapsamdaki kameralar: cameras tablosu ∪ canlı ingest ∪ supervisor dışa aktarımındaki kimlikler."""
-    inv = _INVENTORY.get()
-    entries: dict = {}
-    for row in inv or []:
-        if ctx.camera_ok(row["id"]):
-            entries[row["id"]] = {"camera_id": row["id"], "name": row["name"], "last_seen_at": _iso(row["last_seen_at"]),
-                                  "ingest": None}
+def _live_entries(view: dict, camera_ok, entries: dict) -> dict:
+    """Canlı ingest ∪ supervisor dışa aktarımındaki kimlikler (DB'siz)."""
     with LOCK:
         cams = list(CAMS.values())
     for c in cams:
-        if not ctx.camera_ok(c.id):
+        if not camera_ok(c.id):
             continue
         with c.cond:
             m = dict(c.meta)
@@ -771,9 +769,20 @@ def _health_entries(ctx: AuthCtx, view: dict) -> tuple:
         e["ingest"] = {"mono": mono, "status": m.get("status"), "health": m.get("health"), "outbox": m.get("outbox"),
                        "proc_fps": m.get("proc_fps")}
     for cid in view["camera_ids"]:
-        if ctx.camera_ok(cid):
+        if camera_ok(cid):
             entries.setdefault(cid, {"camera_id": cid, "name": cid, "last_seen_at": None, "ingest": None})
-    return list(entries.values()), inv is not None
+    return entries
+
+
+def _health_entries(ctx: AuthCtx, view: dict) -> tuple:
+    """Kapsamdaki kameralar: cameras tablosu ∪ canlı ingest ∪ supervisor dışa aktarımındaki kimlikler."""
+    inv = _INVENTORY.get()
+    entries: dict = {}
+    for row in inv or []:
+        if ctx.camera_ok(row["id"]):
+            entries[row["id"]] = {"camera_id": row["id"], "name": row["name"], "last_seen_at": _iso(row["last_seen_at"]),
+                                  "ingest": None}
+    return list(_live_entries(view, ctx.camera_ok, entries).values()), inv is not None
 
 
 def _health_report(ctx: AuthCtx) -> dict:
@@ -781,9 +790,44 @@ def _health_report(ctx: AuthCtx) -> dict:
     entries, inv_ok = _health_entries(ctx, view)
     out = camhealth.build(view, entries, now=time.monotonic(), now_wall=time.time(), technical=ctx.technical,
                           ingest_stale_sec=HEALTH_INGEST_STALE_SEC)
+    tracker = HEALTH_TRACKER
+    for c in out["cameras"]:                                   # FAZ 06-B: açık uyarı (kamera kartında gösterilir)
+        c["alert"] = tracker.open_alert(c["camera_id"])
+    out["supervisor"]["alert"] = tracker.open_alert(camhealth.SUPERVISOR)
+    out["alerts"] = tracker.alerts_view(ctx.camera_ok, time.time())["counts"]
     out["inventory"] = "ok" if inv_ok else "unavailable"
     out["poll_after_sec"] = HEALTH_POLL_AFTER_SEC
     return out
+
+
+# ---------------- FAZ 06-B: arka plan durum izleyicisi ----------------
+# Kullanıcı isteğinden BAĞIMSIZ, kapsamsız (tüm kameralar) değerlendirir: geçiş zamanları kimse ekranı açmasa da
+# doğru kaydedilir. DB'ye dokunmaz (envanter kameraları veri yoksa zaten uyarı üretmez). Hata izleyiciyi durdurmaz.
+HEALTH_TRACKER = camhealth.HealthTracker(HEALTH_ALERT_RULES)
+
+
+def _track_once(tracker=None, feed=None) -> None:
+    tracker, feed = tracker or HEALTH_TRACKER, feed or SUP_FEED
+    view = feed.view()
+    now, now_wall = time.monotonic(), time.time()
+    rows = list(_live_entries(view, lambda cid: True, {}).values())
+    rep = camhealth.build(view, rows, now=now, now_wall=now_wall, technical=True,
+                          ingest_stale_sec=HEALTH_INGEST_STALE_SEC)
+    tracker.observe(rep, now, now_wall)
+
+
+def _track_loop(stop: threading.Event, interval: float) -> None:
+    while not stop.wait(interval):
+        try:
+            _track_once()
+        except Exception as exc:                                  # noqa: BLE001 — izleyici ölmesin
+            _rlog("tracker", f"UYARI: sağlık izleyicisi turu başarısız ({type(exc).__name__}).", 60.0)
+
+
+_TRACK_STOP = threading.Event()
+if HEALTH_TRACK_SEC > 0:
+    threading.Thread(target=_track_loop, args=(_TRACK_STOP, HEALTH_TRACK_SEC), name="health-tracker",
+                     daemon=True).start()
 
 
 @app.get("/api/health/cameras")
@@ -803,6 +847,28 @@ def health_camera(camera_id: str, ctx: AuthCtx = Depends(require("viewer"))):
         raise HTTPException(status_code=404, detail="bulunamadı")
     return JSONResponse({"generated_at": rep["generated_at"], "supervisor": rep["supervisor"], "camera": cam,
                          "poll_after_sec": rep["poll_after_sec"]})
+
+
+@app.get("/api/health/cameras/{camera_id}/history")
+def health_camera_history(camera_id: str, ctx: AuthCtx = Depends(require("viewer"))):
+    """FAZ 06-B: kameranın son durum geçişleri (en yeni üstte; dashboard başlangıcından beri, sınırlı)."""
+    if not camhealth.CAMERA_ID.match(camera_id) or not ctx.camera_ok(camera_id):
+        raise HTTPException(status_code=404, detail="bulunamadı")
+    if not any(c["camera_id"] == camera_id for c in _health_report(ctx)["cameras"]):
+        raise HTTPException(status_code=404, detail="bulunamadı")
+    return JSONResponse({"camera_id": camera_id, "tracking_since": _iso(datetime.fromtimestamp(
+        HEALTH_TRACKER.started_wall, timezone.utc)), "history": HEALTH_TRACKER.history(camera_id)})
+
+
+@app.get("/api/health/alerts")
+def health_alerts(ctx: AuthCtx = Depends(require("viewer"))):
+    """FAZ 06-B panel içi uyarılar: açık uyarılar + son 24 saatte çözülenler (kapsamdaki kameralar + süreç gözetimi).
+    DB'siz ve hafif: arayüz her ekranda 30 sn'de bir yoklar (sekme rozeti). 'Gördüm' yalnız tarayıcıda tutulur."""
+    out = HEALTH_TRACKER.alerts_view(ctx.camera_ok, time.time())
+    out["generated_at"] = _iso(datetime.now(timezone.utc))
+    out["tracking"] = HEALTH_TRACK_SEC > 0
+    out["poll_after_sec"] = 30
+    return JSONResponse(out)
 
 
 @app.get("/healthz")

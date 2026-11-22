@@ -255,6 +255,35 @@
   #hlCounts .hc-FATAL b { color: var(--hs-fatal); } #hlCounts .hc-DISCONNECTED b { color: var(--hs-disc); }
   #hlCounts .hc-DEGRADED b { color: var(--warn); } #hlCounts .hc-HEALTHY b { color: var(--ok); }
   @media (prefers-color-scheme: dark) { #hlCounts .hc-FATAL b, #hlCounts .hc-DISCONNECTED b { color: var(--bad); } }
+
+  /* ---------- panel içi uyarılar ve durum geçmişi (FAZ 06-B): önem metinle de yazılır (Kritik / Uyarı) ---------- */
+  .tab-badge { display: inline-block; min-width: 20px; margin-left: 6px; padding: 0 6px; font-size: 12px; font-weight: 700;
+               line-height: 18px; text-align: center; color: #fff; background: var(--hs-warn); border-radius: 9px; }
+  .tab-badge.crit { background: var(--hs-fatal); }
+  .tab-badge.stale { background: transparent; color: var(--ink-soft); border: 1px dashed var(--ink-soft); }
+  .alert-bar { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; padding: 8px 20px; font-size: 13.5px;
+               background: color-mix(in srgb, var(--hs-warn) 16%, var(--panel)); border-bottom: 3px solid var(--hs-warn); }
+  .alert-bar.crit { background: color-mix(in srgb, var(--hs-fatal) 14%, var(--panel)); border-bottom-color: var(--hs-fatal); }
+  .alert-bar ul { margin: 0; padding-left: 18px; flex: 1 1 320px; min-width: 0; overflow-wrap: anywhere; }
+  .alert-bar .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  .hl-alerts { padding: 4px 14px 10px; border-top: 1px solid var(--line); }
+  .hl-alerts h3 { font-size: 14px; margin: 8px 0 6px; }
+  .al-list { list-style: none; margin: 0; padding: 0; }
+  .al-item { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 6px 8px; margin-bottom: 4px;
+             border-left: 5px solid var(--hs-warn); background: var(--concrete); }
+  .al-item.critical { border-left-color: var(--hs-fatal); }
+  .al-item.seen { opacity: .72; }
+  .al-item .al-txt { flex: 1 1 260px; min-width: 0; overflow-wrap: anywhere; }
+  .sev { font-size: 12px; font-weight: 700; padding: 1px 7px; color: #fff; background: var(--hs-warn); white-space: nowrap; }
+  .sev.critical { background: var(--hs-fatal); }
+  details.al-recent { margin-top: 6px; font-size: 13px; }
+  details.al-recent summary, details.hl-hist summary { cursor: pointer; color: var(--ink-soft); }
+  .hl-alert { font-size: 13px; font-weight: 700; margin: 0 0 8px; padding-left: 8px; border-left: 4px solid var(--hs-warn); }
+  .hl-alert.critical { border-left-color: var(--hs-fatal); }
+  details.hl-hist { margin-top: 8px; font-size: 12.5px; }
+  ol.hist { margin: 6px 0; padding-left: 18px; }
+  ol.hist li { margin-bottom: 6px; overflow-wrap: anywhere; }
+  ol.hist .hs { font-size: 11.5px; padding: 0 6px; }
 </style>
 </head>
 <body>
@@ -281,11 +310,12 @@
 
 <nav class="tabs" id="appTabs" role="tablist" aria-label="Ekranlar" hidden>
   <button role="tab" id="tab-live" data-view="live" aria-controls="view-live" aria-selected="true">Canlı İzleme</button>
-  <button role="tab" id="tab-health" data-view="health" aria-controls="view-health" aria-selected="false">Kamera Sağlığı</button>
+  <button role="tab" id="tab-health" data-view="health" aria-controls="view-health" aria-selected="false">Kamera Sağlığı<span class="tab-badge" id="tabHealthBadge" hidden></span></button>
   <button role="tab" id="tab-history" data-view="history" aria-controls="view-history" aria-selected="false">İhlal Geçmişi</button>
   <button role="tab" id="tab-stats" data-view="stats" aria-controls="view-stats" aria-selected="false">İstatistikler</button>
   <button role="tab" id="tab-runs" data-view="runs" aria-controls="view-runs" aria-selected="false">Kamera / Run Raporları</button>
 </nav>
+<div class="alert-bar" id="alertBar" role="status" aria-live="polite" hidden></div>
 
 <main id="view-live" role="tabpanel" aria-labelledby="tab-live" hidden>
   <section>
@@ -336,6 +366,7 @@
     <div class="head"><h2>Kamera sağlığı</h2><button type="button" id="hlRefresh">Şimdi yenile</button></div>
     <div class="hl-sup" id="hlSup" aria-live="polite"></div>
     <div class="tally wrap" id="hlCounts"></div>
+    <div class="hl-alerts" id="hlAlerts"></div>
     <div class="hl-list" id="hlList"></div>
     <p class="note" style="padding-top:10px">Kamera sağlığı yalnız bağlantı, görüntü işleme ve dedektör süreci durumuna
       göre değerlendirilir; ihlal (olay) üretilmemesi arıza anlamına gelmez. "Bağlantı yok" kameraya/ağa ulaşılamadığını,
@@ -1389,7 +1420,7 @@ const SUP_TR = {
   starting: "Dedektör başlatılıyor (model yükleniyor)." };
 const FRESH_TR = { fresh: "Güncel", stale: "Eski (güncellenmiyor)", missing: "Veri yok", invalid: "Geçersiz",
                    disabled: "Yapılandırılmamış" };
-const HL = { timer: null, data: null, at: 0, okAt: 0, busy: false };
+const HL = { timer: null, data: null, at: 0, okAt: 0, busy: false, histOpen: new Set() };
 const OUTDATED_MS = 25000;                  // iki yoklama kaçtıysa eski durum (özellikle "Sağlıklı") gösterilmez
 
 const agoNow = (sec, base) => sec == null ? null : sec + (Date.now() - base) / 1000;
@@ -1438,15 +1469,149 @@ function healthCard(c) {
     el("div", { class: "hl-top" }, el("span", { class: "hl-name", text: c.name }), hsBadge(c.state, c.reason)),
     c.name !== c.camera_id ? el("span", { class: "why", text: c.camera_id }) : null,
     el("p", { class: "hl-why", text: why }),
+    c.alert ? el("p", { class: `hl-alert ${c.alert.severity}`,
+      text: `${c.alert.severity === "critical" ? "Kritik uyarı" : "Uyarı"} açık: ${hsLabel(c.alert.state, c.alert.reason)}, ${fmtLen(agoNow(c.alert.duration_sec, base))} süredir` }) : null,
     el("dl", { class: "al-kv" }, rows.flatMap(([k, v]) => [el("dt", { text: k }), el("dd", { text: v })])),
+    historyDetails(c.camera_id),
     TECH && c.technical ? techDetails({ kaynak: c.source, ...c.technical }) : null);
+}
+/* Durum geçmişi (FAZ 06-B): açılınca yüklenir; 10 sn'lik yenilemede açık kalır ve tazelenir. */
+function historyDetails(cid) {
+  const d = el("details", { class: "hl-hist" }, el("summary", { text: "Durum geçmişi" }), el("p", { class: "why", text: "Yükleniyor…" }));
+  if (HL.histOpen.has(cid)) { d.open = true; loadCamHistory(cid, d); }
+  d.addEventListener("toggle", () => {
+    if (d.open) { HL.histOpen.add(cid); loadCamHistory(cid, d); } else HL.histOpen.delete(cid);
+  });
+  return d;
+}
+async function loadCamHistory(cid, d) {
+  const gen = SESSION, summary = d.firstChild;
+  try {
+    const r = await getJSON(`/api/health/cameras/${encodeURIComponent(cid)}/history`);
+    if (gen !== SESSION || !d.isConnected) return;
+    const items = r.history.slice(0, 20).map(h => el("li", null, hsBadge(h.state, h.reason),
+      el("span", { text: ` ${fmtDT(h.at)}` }),
+      el("span", { class: "why", text: (HR_TR[h.reason] || (h.state === "HEALTHY" ? "Kamera bağlı; görüntüler işleniyor." : ""))
+        + (h.prev_state ? ` Önceki durum: ${hsLabel(h.prev_state, null)}, ${fmtLen(h.prev_duration_sec)} sürdü.` : " Panel açıldığında ilk gözlem.") })));
+    d.replaceChildren(summary, items.length ? el("ol", { class: "hist" }, items) : el("p", { class: "why", text: "Henüz kayıt yok." }),
+      el("p", { class: "why", text: `En yeni üstte; ${fmtDT(r.tracking_since)} tarihinden (panelin başlatılması) beri, en çok son 50 değişim tutulur.` }));
+  } catch (e) {
+    if (gen === SESSION && d.isConnected)
+      d.replaceChildren(summary, el("p", { class: "why", text: `Geçmiş alınamadı: ${e.message || "Dashboard sunucusuna ulaşılamıyor."}` }));
+  }
+}
+function fmtLen(sec) {
+  if (sec == null) return "–";
+  const s = Math.max(0, Math.round(sec));
+  if (s < 60) return `${s} sn`;
+  if (s < 3600) return `${Math.floor(s / 60)} dk`;
+  return `${Math.floor(s / 3600)} sa ${Math.floor((s % 3600) / 60)} dk`;
+}
+
+/* --- Panel içi uyarılar (FAZ 06-B) ---
+   /api/health/alerts her ekranda 30 sn'de bir (sekme görünürken) yoklanır: sekme rozeti + üst şerit. "Gördüm" yalnız
+   bu tarayıcıda, kullanıcı adına göre saklanır (sunucuya yazılmaz; uyarıyı kapatmaz, başka kullanıcıyı etkilemez). */
+const AL = { data: null, at: 0, timer: null, busy: false, acks: new Set(), barKey: null };
+const ALERT_STALE_MS = 90000;
+const ackKey = () => ME ? `ppe.health.ack.${ME.username}` : null;
+function loadAcks() {
+  AL.acks = new Set();
+  try {
+    const v = JSON.parse(localStorage.getItem(ackKey()) || "[]");
+    if (Array.isArray(v)) v.slice(-200).forEach(x => { if (typeof x === "string") AL.acks.add(x); });
+  } catch (e) { /* depolama kapalı: yalnız bellekte */ }
+}
+function ackAlerts(ids) {
+  ids.forEach(i => AL.acks.add(i));
+  try { localStorage.setItem(ackKey(), JSON.stringify([...AL.acks].slice(-200))); } catch (e) { /* yalnız bellekte */ }
+  renderAlerts();
+}
+const alertName = a => a.scope === "supervisor" ? "Dedektör süreç gözetimi" : (a.name || a.camera_id);
+const alertText = a => `${alertName(a)}: ${hsLabel(a.state, a.reason)} (${fmtLen(agoNow(a.duration_sec, AL.at))} süredir)`;
+function renderAlerts() {
+  const open = AL.data ? AL.data.open : [];
+  const unacked = open.filter(a => !AL.acks.has(a.id));
+  const crit = unacked.some(a => a.severity === "critical");
+  const stale = !!AL.data && Date.now() - AL.at > ALERT_STALE_MS;
+  const b = $("tabHealthBadge");
+  b.hidden = !unacked.length && !stale;
+  b.textContent = stale ? "?" : String(unacked.length);
+  b.className = "tab-badge" + (stale ? " stale" : crit ? " crit" : "");
+  $("tab-health").setAttribute("aria-label", stale ? "Kamera Sağlığı, uyarı bilgisi güncellenemiyor"
+    : unacked.length ? `Kamera Sağlığı, ${unacked.length} görülmemiş uyarı` : "Kamera Sağlığı");
+  const bar = $("alertBar"), onHealth = !$("view-health").hidden;
+  const key = onHealth || !unacked.length ? "" : unacked.map(a => a.id).join(",");
+  if (key !== AL.barKey) {                       // yalnız içerik değişince (ekran okuyucu her yoklamada okumasın)
+    AL.barKey = key;
+    if (!key) { bar.hidden = true; bar.replaceChildren(); }
+    else {
+      const go = el("button", { type: "button", text: "Kamera Sağlığı'nı aç" });
+      go.onclick = () => showView("health", true);
+      const ok = el("button", { type: "button", text: "Gördüm (sustur)" });
+      ok.onclick = () => ackAlerts(unacked.map(a => a.id));
+      bar.className = "alert-bar" + (crit ? " crit" : "");
+      bar.replaceChildren(el("b", { text: `${crit ? "✕ Kritik:" : "! Uyarı:"} ${unacked.length} açık kamera uyarısı` }),
+        el("ul", null, unacked.slice(0, 3).map(a => el("li", { text: alertText(a) })),
+          unacked.length > 3 ? el("li", { text: `… ve ${unacked.length - 3} uyarı daha` }) : null),
+        el("div", { class: "actions" }, go, ok));
+      bar.hidden = false;
+    }
+  }
+  if (onHealth) renderAlertList();
+}
+function renderAlertList() {
+  const d = AL.data, box = $("hlAlerts");
+  if (!d) { box.replaceChildren(); return; }
+  const rows = d.open.map(a => {
+    const seen = AL.acks.has(a.id);
+    const btn = seen ? el("span", { class: "why", text: "Görüldü" }) : el("button", { type: "button", text: "Gördüm" });
+    if (!seen) btn.onclick = () => ackAlerts([a.id]);
+    const now = a.current_state && a.current_state !== a.state ? ` Şu an: ${hsLabel(a.current_state, null)}.` : "";
+    return el("li", { class: `al-item ${a.severity}${seen ? " seen" : ""}`, "data-alert": a.id },
+      el("span", { class: `sev ${a.severity}`, text: a.severity === "critical" ? "Kritik" : "Uyarı" }),
+      el("span", { class: "al-txt", text: alertText(a) + now }), btn);
+  });
+  const recent = d.recent.map(a => el("li", { text: `${alertName(a)}: ${hsLabel(a.state, a.reason)} — ${fmtLen(a.duration_sec)} sürdü; `
+    + `${fmtDT(a.resolved_at)} itibarıyla ${hsLabel(a.resolved_state, null)}.` }));
+  box.replaceChildren(el("h3", { text: `Açık uyarılar (${d.open.length})` }),
+    rows.length ? el("ul", { class: "al-list" }, rows) : el("p", { class: "why", text: "Açık uyarı yok." }),
+    el("details", { class: "al-recent" }, el("summary", { text: `Son 24 saatte çözülen uyarılar (${recent.length})` }),
+      recent.length ? el("ul", null, recent) : el("p", { class: "why", text: "Yok." })),
+    el("p", { class: "why", text: `Uyarılar ${fmtDT(d.tracking_since)} tarihinden (panelin başlatılması) beri tutulur. Kısa kesintiler `
+      + `uyarı üretmez (bağlantı yok / bilgi yok 1 dk, analiz sorunu / yeniden başlatma 5 dk); "Müdahale gerekli" hemen uyarır. `
+      + `"Gördüm" uyarıyı yalnız bu tarayıcıda susturur; uyarıyı kapatmaz.` }));
+}
+async function pollAlerts() {
+  if (!ME || AL.busy) return;
+  AL.busy = true;
+  const gen = SESSION;
+  try {
+    const d = await getJSON("/api/health/alerts");
+    if (gen !== SESSION) return;
+    AL.data = d; AL.at = Date.now();
+  } catch (e) { /* sessizce yeniden denenir; 90 sn güncellenemezse rozet "?" olur */ }
+  finally { AL.busy = false; }
+  if (gen === SESSION) renderAlerts();
+}
+function startAlerts() {
+  stopAlerts();
+  loadAcks();
+  pollAlerts();
+  AL.timer = setInterval(() => { if (!document.hidden) pollAlerts(); else renderAlerts(); }, 30000);
+}
+function stopAlerts() {
+  if (AL.timer) { clearInterval(AL.timer); AL.timer = null; }
+  AL.data = null; AL.at = 0; AL.acks = new Set(); AL.barKey = null;
+  $("alertBar").hidden = true; $("alertBar").replaceChildren(); $("tabHealthBadge").hidden = true;
+  $("tab-health").setAttribute("aria-label", "Kamera Sağlığı"); $("hlAlerts").replaceChildren();
 }
 function renderHealth() {
   const d = HL.data;
   if (!d) { $("hlList").replaceChildren(el("div", { class: "empty", text: "Sağlık bilgisi henüz yüklenmedi." })); return; }
   const outdated = Date.now() - HL.okAt > OUTDATED_MS;
   // Güncellenemiyorsa son bilinen durum, tazelik ve ileriye dönük tahminler (sonraki deneme, devre) gösterilmez.
-  const old = { state: "UNKNOWN", reason: "ui_outdated", freshness: "stale", next_retry_in_sec: null, breaker: null };
+  const old = { state: "UNKNOWN", reason: "ui_outdated", freshness: "stale", next_retry_in_sec: null, breaker: null,
+                alert: null };
   const S = outdated ? { ...d.supervisor, ...old } : d.supervisor;
   const cams = d.cameras.map(c => outdated ? { ...c, ...old } : c);
   const supWhy = SUP_TR[S.reason] || HR_TR[S.reason] || (S.state === "HEALTHY" ? "Dedektör süreci çalışıyor; otomatik kurtarma devrede." : HR_TR.other);
@@ -1462,12 +1627,14 @@ function renderHealth() {
   $("hlCounts").replaceChildren(...HS_ORDER.map(s => el("div", { class: `hc-${s}` }, el("b", { text: String(cnt[s]) }), el("span", { text: HS_TR[s] }))));
   $("hlList").replaceChildren(...(cams.length ? cams.map(healthCard)
     : [el("div", { class: "empty", text: "Yetkili olduğunuz kamera yok veya henüz hiçbir kameradan veri alınmadı." })]));
+  renderAlertList();
 }
 async function loadHealth() {
   if (HL.busy) return;
   HL.busy = true;
   const gen = SESSION;
   if (!HL.data) setStatus("hlStatus", "Yükleniyor…");
+  pollAlerts();                                   // ekran açıkken uyarılar da 10 sn'de bir tazelenir
   try {
     const d = await getJSON("/api/health/cameras");
     HL.data = d; HL.at = Date.now(); HL.okAt = HL.at;
@@ -1504,6 +1671,7 @@ function showView(v, user) {
   if (!VIEWS.includes(v) || (v === "live" && !LIVE_OK) || (v === "runs" && !TECH)) v = LIVE_OK ? "live" : "stats";
   VIEWS.forEach(x => { $("view-" + x).hidden = x !== v; $("tab-" + x).setAttribute("aria-selected", String(x === v)); });
   if (user) window.history.replaceState(null, "", v === "live" ? location.pathname : "#" + v);
+  renderAlerts();                                 // şerit sağlık ekranında gizlenir, diğer ekranlarda görünür
   if (v === "health") { startHealth(); return; }
   stopHealth();
   if (v !== "live") refreshView(v);
@@ -1538,7 +1706,8 @@ function clearUserData() {         // önceki kullanıcının verisi (görüntü
   for (const id of ["hTable", "rTable", "rCams", "sTiles", "sChart", "sCams", "sStatusTbl", "sDailyTable", "sReview",
                     "detailBody", "peopleWrap", "covWrap", "hlSup", "hlCounts", "hlList"]) $(id).replaceChildren();
   for (const id of ["hStatus", "sStatus", "rStatus", "hlStatus"]) setStatus(id, "");
-  stopHealth(); HL.data = null; HL.at = 0; HL.okAt = 0;
+  stopHealth(); HL.data = null; HL.at = 0; HL.okAt = 0; HL.histOpen.clear();
+  stopAlerts();
   $("hMore").hidden = true; $("rMore").hidden = true; $("hRunChip").hidden = true;
   H.cursor = null; H.run = null; R.cursor = null; lastDaily = [];
   DETAIL_CACHE.clear(); DETAIL_SEQ++;              // önceki oturumun detay yanıtları yeni kullanıcıya gösterilmez
@@ -1574,6 +1743,7 @@ function startApp(me) {
   for (const id of ["covBox", "reportBox", "hNoteTrack", "sNoteRaw"]) $(id).hidden = !TECH;
   if (!LIVE_OK) { $("conn").className = ""; $("connText").textContent = "Canlı izleme yetkisi yok"; }
   statsDefaultRange();
+  startAlerts();
   showView(location.hash.slice(1), false);
   if (LIVE_OK) { connectWS(); tick(); liveTimer = setInterval(tick, 700); }
 }
