@@ -126,6 +126,35 @@ def _env() -> dict:
     return {**detector_env.read_env_file(), **os.environ}
 
 
+CRED_SOURCES = ("env", "store")
+STORE_ENV = "PPE_CAMERA_STORE_CREDENTIALS"
+
+
+def credential_source(env: dict | None = None) -> str:
+    """FAZ 06-D: CAMERA_CREDENTIAL_SOURCE = env (06-C: detector/.env CAMERA_CRED_<kimlik>, düz metin; varsayılan,
+    geriye uyumluluk) | store (Windows Credential Manager; YALNIZ depo — eksik kayıtta .env'e DÜŞÜLMEZ)."""
+    v = ((env if env is not None else _env()).get("CAMERA_CREDENTIAL_SOURCE") or "env").strip().lower()
+    if v not in CRED_SOURCES:
+        raise ConfigError("credential_source_invalid")
+    return v
+
+
+def store_credential(camera_id: str, store=None):
+    """Güvenli depodan (kullanıcı, parola) veya None. Depo hatası ConfigError'a çevrilir (kod; içerik yok)."""
+    import credstore
+    try:
+        return (store or credstore.open_store()).get(camera_id)
+    except credstore.CredentialError as exc:
+        raise ConfigError(exc.code if exc.code.startswith(("store_", "credential_")) else "credential_unavailable",
+                          camera_id) from None
+
+
+def env_credential_ids(env: dict | None = None) -> list:
+    """Ortamda/.env'de CAMERA_CRED_* adları (yalnız kimlikler; değer okunmaz). Windows büyük harf kopyaları dahil."""
+    env = env if env is not None else _env()
+    return sorted({k[len("CAMERA_CRED_"):] for k in env if k.upper().startswith("CAMERA_CRED_")})
+
+
 def credential(camera_id: str, env: dict | None = None):
     """CAMERA_CRED_<kimlik>=kullanici:parola -> (kullanici, parola); yoksa None. Geçersiz biçim ConfigError."""
     env = env if env is not None else _env()
@@ -147,23 +176,28 @@ def build_url(c: dict, cred) -> str:
     return f"{c['scheme']}://{auth}{host}:{c['port']}{c['path']}"
 
 
-def entries_for(cams: list, env: dict | None = None) -> tuple[list, dict, dict]:
-    """Etkin kameralar -> ('[kimlik]Ad=adres' öğeleri, {kimlik: sürüm}, {kimlik: hata_kodu})."""
+def entries_for(cams: list, env: dict | None = None, store=None, embed: bool = True) -> tuple[list, dict, dict]:
+    """Etkin kameralar -> ('[kimlik]Ad=adres' öğeleri, {kimlik: sürüm}, {kimlik: hata_kodu}).
+    store modunda (FAZ 06-D) kimlik bilgisi depodan DOĞRULANIR; embed=False ise adrese GÖMÜLMEZ (dedektör ana süreci
+    parolalı adres tutmaz; her kamera süreci kendi kaydını bağlanmadan önce okur — worker_source)."""
     env = _env() if env is None else env
+    mode = credential_source(env)
     items, versions, errors = [], {}, {}
     for c in cams:
         if not c["enabled"]:
             continue
         try:
-            cred = credential(c["camera_id"], env)
+            cred = credential(c["camera_id"], env) if mode == "env" else \
+                (store_credential(c["camera_id"], store) if c["credential_required"] else None)
         except ConfigError as exc:
             errors[c["camera_id"]] = exc.code
             continue
         if c["credential_required"] and cred is None:
             errors[c["camera_id"]] = "credential_missing"
             continue
-        items.append(f"[{c['camera_id']}]{c['name']}={build_url(c, cred)}")
+        items.append(f"[{c['camera_id']}]{c['name']}={build_url(c, cred if (embed or mode == 'env') else None)}")
         versions[c["camera_id"]] = c["config_version"]
+        cred = None                                         # ömür kısa: yalnız doğrulama/URL için
     return items, versions, errors
 
 
@@ -192,14 +226,51 @@ def read_file(path: Path) -> list:
     return validate_doc(doc)
 
 
-def load_sources(path: Path, env: dict | None = None) -> tuple[list, dict]:
+def load_sources(path: Path, env: dict | None = None, store=None) -> tuple[list, dict]:
     """Dedektör açılışı: (öğeler, sürümler). Herhangi bir etkin kamerada kimlik bilgisi sorunu -> ConfigError
-    (kod 2, fatal; kısmi başlatma veya eski kaynaklara sessiz dönüş yok)."""
-    items, versions, errors = entries_for(read_file(path), env)
+    (kod 2, fatal; kısmi başlatma veya eski kaynaklara sessiz dönüş yok). store modunda öğeler kimlik bilgisiz;
+    depodan okuyacak kameralar publish_store_cameras ile kamera süreçlerine bildirilir."""
+    env = _env() if env is None else env
+    cams = read_file(path)
+    items, versions, errors = entries_for(cams, env, store, embed=False)
     if errors:
         cid = sorted(errors)[0]
         raise ConfigError(errors[cid], cid, f"{len(errors)} kamera")
+    publish_store_cameras([c["camera_id"] for c in cams if c["enabled"] and c["credential_required"]]
+                          if credential_source(env) == "store" else [])
     return items, versions
+
+
+def publish_store_cameras(cids: list) -> None:
+    os.environ[STORE_ENV] = json.dumps(sorted(cids), separators=(",", ":"))
+
+
+def scrub_env_credentials() -> int:
+    """Açılışta kaynak listesi kurulduktan SONRA çağrılır: CAMERA_CRED_* süreç ortamından çıkarılır, böylece kamera
+    süreçleri ve sonradan açılan süreçler düz metin parolayı ortamda devralmaz (env modunda adresler zaten kurulmuştur;
+    store modunda hiç kullanılmaz). Döner: kaldırılan sayısı (değer okunmaz)."""
+    keys = [k for k in os.environ if k.upper().startswith("CAMERA_CRED_")]
+    for k in keys:
+        os.environ.pop(k, None)
+    return len(keys)
+
+
+def worker_source(camera_id: str, source: str, store=None) -> str:
+    """Kamera süreci: store modunda kaydını depodan okuyup adrese ekler (yalnız bu süreçte, bağlanmadan hemen önce;
+    önbellek yok). Kayıt yok/bozuk/erişilemez -> ConfigError (kamera başlamaz, kod 2; anonim bağlanma denenmez)."""
+    try:
+        need = camera_id in json.loads(os.environ.get(STORE_ENV) or "[]")
+    except ValueError:
+        raise ConfigError("credential_list_invalid", camera_id) from None
+    if not need:
+        return source
+    cred = store_credential(camera_id, store)
+    if cred is None:
+        raise ConfigError("credential_missing", camera_id)
+    scheme, rest = source.split("://", 1)
+    if "@" in rest.split("/", 1)[0]:
+        raise ConfigError("source_has_userinfo", camera_id)       # beklenmez: dosyadan gelen adres kimlik bilgisizdir
+    return f"{scheme}://{quote(cred[0], safe='')}:{quote(cred[1], safe='')}@{rest}"
 
 
 def publish_versions(versions: dict) -> None:
@@ -280,7 +351,12 @@ def sync(path: Path, *, dry_run=False, env=None, out=print, **kw) -> int:
     except ConfigError as exc:
         out(f"HATA: istenen yapılandırma alınamadı ({exc.code}); bu bilgisayardaki dosya DEĞİŞMEDİ.")
         return 2
-    items, versions, errors = entries_for(cams, env)
+    try:
+        mode = credential_source(env)
+        items, versions, errors = entries_for(cams, env, embed=False)   # parolalı adres sync'te KURULMAZ
+    except ConfigError as exc:
+        out(f"HATA: kimlik bilgisi kaynağı geçersiz ({exc.code}); bu bilgisayardaki dosya DEĞİŞMEDİ.")
+        return 2
     if not errors:
         import camlock                                         # aynı fiziksel kaynak iki kimlikle (FAZ 05-B kuralı)
         ents = [(it.split("]", 1)[0][1:], "", it.split("=", 1)[1]) for it in items]
@@ -301,7 +377,10 @@ def sync(path: Path, *, dry_run=False, env=None, out=print, **kw) -> int:
         except ConfigError as exc:
             out(f"UYARI: sonuç dashboard'a bildirilemedi ({exc.code}).")
         out(f"HATA: {len(errors)} kamerada sorun var; {path.name} YAZILMADI, çalışan yapılandırma değişmedi. "
-            "Kimlik bilgisi için detector/.env içinde CAMERA_CRED_<kimlik>=kullanici:parola tanımlayın.")
+            + ("Kimlik bilgisi için: python camconfig.py set-credential <kimlik> (dedektörü çalıştıran Windows "
+               "hesabıyla)." if mode == "store" else
+               "Kimlik bilgisi için detector/.env içinde CAMERA_CRED_<kimlik>=kullanici:parola tanımlayın "
+               "(önerilen: güvenli depo, bkz. migrate-credentials)."))
         return 1
     write_atomic(path, file_doc(cams))
     try:
@@ -329,12 +408,18 @@ def status(path: Path, out=print, **kw) -> int:
         out(f"Dashboard'a ulaşılamadı ({exc.code}).")
         remote = {}
     env = _env()
+    try:
+        mode = credential_source(env)
+    except ConfigError as exc:
+        out(f"HATA: {exc.code}")
+        return 2
+    out(f"Kimlik bilgisi kaynağı: {'güvenli depo (Windows Credential Manager)' if mode == 'store' else '.env (düz metin)'}")
     for cid in sorted(set(local) | set(remote)):
         lv, rv = (local.get(cid) or {}).get("config_version"), (remote.get(cid) or {}).get("config_version")
         try:
-            cred = "var" if credential(cid, env) else "yok"
-        except ConfigError:
-            cred = "geçersiz"
+            cred = "var" if (credential(cid, env) if mode == "env" else store_credential(cid)) else "yok"
+        except ConfigError as exc:
+            cred = f"kullanılamıyor ({exc.code})"
         out(f"  [{cid}] bu bilgisayar {lv}  dashboard {rv}  {'GÜNCEL' if lv == rv else 'FARKLI (sync gerekli)'}  "
             f"kimlik bilgisi {cred}")
     return 0
@@ -348,7 +433,35 @@ def main(argv=None) -> int:
     s.add_argument("--dry-run", action="store_true")
     sub.add_parser("status")
     sub.add_parser("rollback")
+    # FAZ 06-D kimlik bilgisi yönetimi (parola ASLA argüman olarak alınmaz; bkz. credops.py)
+    c = sub.add_parser("set-credential", help="kamera kimlik bilgisini güvenli depoya yaz (parola görünmez sorulur)")
+    c.add_argument("camera_id")
+    c.add_argument("--username", help="kamera kullanıcı adı (verilmezse sorulur)")
+    sub.add_parser("credential-status", help="kayıt var/yok/bozuk ve son güncelleme (gizli değer gösterilmez)")
+    c = sub.add_parser("remove-credential", help="depodaki kaydı sil (kimlik yazılarak onaylanır)")
+    c.add_argument("camera_id")
+    c = sub.add_parser("migrate-credentials", help=".env CAMERA_CRED_* -> güvenli depo (varsayılan kuru çalıştırma)")
+    c.add_argument("--env-file", help="varsayılan: dedektörün .env dosyası")
+    c.add_argument("--apply", action="store_true")
+    c.add_argument("--replace-existing", action="store_true", help="depoda farklı değer varsa bilinçli değiştir")
+    c = sub.add_parser("clean-env-credentials", help=".env'den düz metin satırlarını kaldır (ayrı, onaylı)")
+    c.add_argument("--env-file")
+    c.add_argument("--apply", action="store_true")
+    c.add_argument("--inventory", action="append", default=[], help="düz metin kopya aranacak ek klasör (yalnız ad)")
     a = ap.parse_args(argv)
+    if a.cmd in ("set-credential", "credential-status", "remove-credential", "migrate-credentials",
+                 "clean-env-credentials"):
+        import credops
+        envf = Path(getattr(a, "env_file", None) or detector_env.env_file() or HERE / ".env")
+        if a.cmd == "set-credential":
+            return credops.set_credential(a.camera_id, a.username)
+        if a.cmd == "credential-status":
+            return credops.credential_status()
+        if a.cmd == "remove-credential":
+            return credops.remove_credential(a.camera_id)
+        if a.cmd == "migrate-credentials":
+            return credops.migrate(envf, apply=a.apply, replace_existing=a.replace_existing)
+        return credops.clean_env(envf, apply=a.apply, inventory_dirs=a.inventory)
     path = Path(a.file) if a.file else (config_path() or HERE / "cameras.json")
     if a.cmd == "sync":
         return sync(path, dry_run=a.dry_run)

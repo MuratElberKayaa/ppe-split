@@ -133,7 +133,8 @@ yeniden başlatmaz. Değişiklik "Beklemede" görünür ve dedektör bilgisayar�
 cd detector
 # bir kez: detector\.env içine
 #   CAMERA_CONFIG_FILE=cameras.json
-#   CAMERA_CRED_<kamera_kimliği>=kullanici:parola      (kimlik bilgisi isteyen her kamera için)
+#   CAMERA_CREDENTIAL_SOURCE=store                     (önerilen; FAZ 06-D güvenli depo)
+.venv\Scripts\python camconfig.py set-credential <kamera_kimliği>   # parola görünmeden sorulur (her kamera için)
 .venv\Scripts\python camconfig.py sync --dry-run       # kontrol (hiçbir şey yazmaz)
 .venv\Scripts\python camconfig.py sync                 # cameras.json yazılır, önceki .bak olarak kalır
 .venv\Scripts\python supervisor.py stop                # (supervisor yoksa dedektörü Ctrl+C ile durdurun)
@@ -142,8 +143,18 @@ cd detector
 .venv\Scripts\python camconfig.py rollback             # sorun olursa: önceki yapılandırma + yeniden başlatma
 ```
 
-- Kullanıcı adı/parola dashboard'a **girilemez ve orada saklanmaz** (güvenli saklama altyapısı yok; mevcut yöntem:
-  dedektör bilgisayarındaki `detector/.env`). `cameras.json` kimlik bilgisi içermez.
+- Kullanıcı adı/parola dashboard'a **girilemez ve gönderilmez**; `cameras.json` ve `.bak` kimlik bilgisi içermez.
+- **Kimlik bilgisi deposu (FAZ 06-D):** `CAMERA_CREDENTIAL_SOURCE=store` iken parolalar YALNIZ Windows Credential
+  Manager'dan (dedektörü çalıştıran Windows hesabının kasası) okunur; eksik/bozuk/erişilemez kayıtta o kamera
+  başlamaz ve `.env`'e **düşülmez**. `env` (varsayılan, eski davranış) düz metin `CAMERA_CRED_<kimlik>` kullanır.
+  Komutlar: `set-credential <kimlik>`, `credential-status`, `remove-credential <kimlik>`,
+  `migrate-credentials [--apply]` (`.env` → depo; varsayılan kuru çalıştırma, `.env` değişmez),
+  `clean-env-credentials [--apply]` (ayrı onaylı; düz metin satırları kaldırır, yedek oluşturmaz).
+  **Hesap kuralı:** `set-credential`, `sync` ve dedektör AYNI Windows hesabıyla çalışmalı. Başka hesap/hizmet hesabı,
+  Görev Zamanlayıcı'da "parolayı saklamadan çalıştır" (S4U) veya başka bilgisayar kayıtları göremez → parolalar o
+  hesapta yeniden girilir. Depo yedeklenmez/taşınmaz; kurtarma = parolayı yeniden girmek (ayrıntı:
+  `docs/productization/PHASE_06D_SECURE_CREDENTIALS_REPORT.md`). Parola değişince dedektör kendiliğinden yeniden
+  başlamaz: kamerayı/dedektörü yeniden başlatın.
 - `sync` hep-ya-da-hiç çalışır: bir etkin kamerada kimlik bilgisi eksik/geçersizse veya aynı fiziksel kaynak iki
   kimlikle tanımlıysa dosya **yazılmaz** ve dashboard'da "Uygulanamadı" + neden görünür. Dosya eksik/bozuksa dedektör
   kod 2 ile başlamaz (supervisor yeniden başlatma döngüsüne girmez; eski kaynaklara sessizce dönülmez).

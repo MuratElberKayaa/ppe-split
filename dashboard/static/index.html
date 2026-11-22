@@ -508,10 +508,10 @@
       <label>Port (boş: varsayılan)<input name="port" type="number" min="1" max="65535" placeholder="554"></label>
       <label>Akış yolu<input name="path" maxlength="500" autocomplete="off" spellcheck="false" placeholder="/stream1"></label>
       <label class="cm-check"><input type="checkbox" name="credential_required" checked> Kamera kullanıcı adı ve parola istiyor</label>
-      <div class="cm-cred" id="cmCred">Kullanıcı adı ve parola bu ekrandan girilemez ve dashboard'da saklanmaz (güvenli
-        saklama altyapısı yok). Dedektör bilgisayarında <code>detector/.env</code> dosyasına
-        <code id="cmCredVar">CAMERA_CRED_&lt;kimlik&gt;=kullanici:parola</code> satırını ekleyin. Adres alanlarına
-        kullanıcı adı, parola veya token yazmayın.</div>
+      <div class="cm-cred" id="cmCred">Kullanıcı adı ve parola bu ekrandan girilemez ve dashboard'a hiç gönderilmez.
+        Dedektör bilgisayarında, dedektörü çalıştıran Windows hesabıyla şu komutu çalıştırın (parola ekranda görünmeden
+        sorulur ve Windows Credential Manager'da saklanır): <code id="cmCredVar">python camconfig.py set-credential &lt;kimlik&gt;</code>.
+        Adres alanlarına kullanıcı adı, parola veya token yazmayın.</div>
       <div class="actions"><button type="button" id="cmTest">Bağlantıyı test et</button>
         <button type="submit" class="primary" id="cmSave">Kaydet</button></div>
       <div id="cmTestResult" aria-live="polite"></div>
@@ -1724,8 +1724,12 @@ const CM_REASON = {
   awaiting_sync: "Dedektör bilgisayarında 'python camconfig.py sync' çalıştırılmalı, ardından dedektör yeniden başlatılmalı.",
   awaiting_restart: "Yapılandırma dedektör bilgisayarına yazıldı; dedektör yeniden başlatılınca uygulanır.",
   version_mismatch: "Dedektör farklı bir yapılandırma sürümüyle çalışıyor; sync ve yeniden başlatma gerekli.",
-  credential_missing: "Dedektör bilgisayarında bu kameranın kimlik bilgisi tanımlı değil (CAMERA_CRED_<kimlik>).",
+  credential_missing: "Dedektör bilgisayarında bu kameranın kimlik bilgisi yok: 'python camconfig.py set-credential <kimlik>'.",
   credential_invalid: "Dedektör bilgisayarındaki kimlik bilgisi biçimi geçersiz (kullanici:parola olmalı).",
+  credential_corrupt: "Güvenli depodaki kimlik bilgisi kaydı bozuk; set-credential ile yeniden girilmeli.",
+  store_unavailable: "Güvenli depo bu Windows hesabı için erişilemez (dedektör farklı hesapla mı çalışıyor?).",
+  store_unsupported_platform: "Bu işletim sisteminde güvenli kimlik bilgisi deposu desteklenmiyor.",
+  credential_source_invalid: "Dedektör bilgisayarında CAMERA_CREDENTIAL_SOURCE geçersiz (env veya store olmalı).",
   duplicate_source: "Aynı kaynak dedektörde başka bir kimlikle tanımlı (çift işleme engellendi).",
   detector_config_invalid: "Dedektör yapılandırma hatası nedeniyle başlamadı; dedektör bilgisayarında 'python camconfig.py status' çalıştırın.",
   duplicate_camera_elsewhere: "Kamera başka bir dedektör tarafından işleniyor; ikinci kez açılması engellendi.",
@@ -1850,7 +1854,7 @@ function cmOpen(item, adopt) {
 }
 function cmCredHint() {
   const id = cmField("camera_id").value.trim() || "<kimlik>";
-  $("cmCredVar").textContent = `CAMERA_CRED_${id}=kullanici:parola`;
+  $("cmCredVar").textContent = `python camconfig.py set-credential ${id}`;
   $("cmCred").hidden = !cmField("credential_required").checked;
 }
 function cmClose(force) {

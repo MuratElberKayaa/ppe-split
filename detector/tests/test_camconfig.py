@@ -110,8 +110,9 @@ def test_parse_sources_merges_managed_with_legacy_and_publishes_versions(tmp_pat
     assert [(c, n) for c, n, _ in entries] == [("kule", "Kule"), ("kapi1", "Giriş kapısı")]   # pasif kamera yok
     assert cc.version_for("kapi1") == 3 and cc.version_for("kule") is None
     monkeypatch.delenv("VIDEO_SOURCES")
+    monkeypatch.setenv("CAMERA_CRED_kapi1", f"admin:{PW}")           # 06-D: açılışta ortamdan temizlenir
     assert [c for c, _, _ in d.parse_sources()] == ["kapi1"]          # videos/ yedeği KULLANILMAZ
-    monkeypatch.delenv("CAMERA_CRED_kapi1")
+    monkeypatch.setenv("CAMERA_CRED_kapi1", "")
     with pytest.raises(cc.ConfigError, match="credential_missing"):
         d.parse_sources()
 

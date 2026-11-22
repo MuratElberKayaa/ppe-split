@@ -115,7 +115,15 @@ def parse_sources():
         if f.exists():
             raw = [l.strip() for l in f.read_text(encoding="utf-8").splitlines()
                    if l.strip() and not l.strip().startswith("#")]
-    managed, versions = camconfig.load_sources(cfg) if cfg is not None else ([], {})
+    if cfg is not None:
+        managed, versions = camconfig.load_sources(cfg)
+        left = camconfig.env_credential_ids()
+        if left and camconfig.credential_source() == "store":   # FAZ 06-D: kullanılmaz; yalnız temizlik hatırlatması
+            print(f"UYARI: .env'de {len(left)} düz metin kamera kimlik bilgisi duruyor; güvenli depo modunda "
+                  f"KULLANILMIYOR. Temizlemek için: python camconfig.py clean-env-credentials", flush=True)
+    else:
+        managed, versions = [], {}
+        camconfig.publish_store_cameras([])
     if not raw and cfg is None:                   # videos/ klasöründeki tüm videolar
         vd = Path(__file__).with_name("videos")
         exts = {".mp4", ".avi", ".mov", ".mkv", ".m4v", ".webm"}
@@ -126,6 +134,7 @@ def parse_sources():
         raw = [os.getenv("VIDEO_SOURCE", "videos/video.mp4")]
     entries, warnings = protocol.camera_entries(raw + managed, os.getenv("CAMERA_ID_MODE", "index").strip().lower())
     camconfig.publish_versions(versions)          # kamera süreçleri kare meta'sına config_version ekler
+    camconfig.scrub_env_credentials()             # FAZ 06-D: kamera süreçleri düz metin parolayı ortamda devralmaz
     for w in warnings:
         print(f"UYARI: {w}", flush=True)
     return entries
@@ -435,6 +444,15 @@ def _stream_worker_locked(cid, name, source, stop):
     tel = telemetry.for_camera(cid, device=DEVICE)
     tel.set_output(outbox_mod.path_for(cid).with_suffix(".health.json"))   # gizli bilgi/görüntü içermez
     tel.start_flusher()                          # kare gelmese de (donmuş akış) sağlık dosyası güncellenir
+    # FAZ 06-D: store modunda bu kameranın kimlik bilgisi YALNIZ bu süreçte, outbox/model açılmadan okunur. Okunamazsa
+    # kamera başlamaz (kod 2: supervisor/camwatch yeniden başlatmaz, diğer kameralar sürer); anonim bağlanma denenmez.
+    try:
+        source = camconfig.worker_source(cid, source)
+    except camconfig.ConfigError as exc:
+        tel.open_failed("credential_unavailable")
+        print(f"[{cid}] HATA: kamera kimlik bilgisi kullanılamıyor ({exc.code}); bu kamera başlatılmadı. "
+              f"Bkz. python camconfig.py credential-status", flush=True)
+        raise SystemExit(runstate.EXIT_CONFIG) from None
     sender = _make_sender(cid, name)
     if sender is None:                           # outbox kilitli/bozuk: bu kamera başlatılmaz (diğerleri sürer)
         tel.open_failed("outbox_unavailable")

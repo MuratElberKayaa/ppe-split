@@ -30,6 +30,29 @@ os.environ["INGEST_TOKEN"] = ""
 _CAMLOCK_TMP = tempfile.mkdtemp(prefix="ppe-camlock-test-")
 os.environ["PPE_CAMERA_LOCK_DIR"] = _CAMLOCK_TMP
 atexit.register(shutil.rmtree, _CAMLOCK_TMP, True)
+# FAZ 06-D: kimlik bilgisi deposu testte oturuma özel AD ALANINDA (gerçek 'PPE-Detector/camera/*' kayıtları okunmaz,
+# yazılmaz, silinmez); denetim kaydı geçici klasörde. Oturum sonunda bu ad alanındaki sahte kayıtlar silinir.
+os.environ["PPE_CREDENTIAL_NAMESPACE"] = f"PPE-Detector-TEST-{os.getpid()}-{int(time.time())}"
+_CRED_TMP = tempfile.mkdtemp(prefix="ppe-cred-test-")
+os.environ["PPE_CREDENTIAL_AUDIT_DIR"] = _CRED_TMP
+os.environ.pop("CAMERA_CREDENTIAL_SOURCE", None)
+atexit.register(shutil.rmtree, _CRED_TMP, True)
+
+
+def _purge_test_credentials():
+    if os.name != "nt":
+        return
+    try:
+        import credstore
+        s = credstore.WindowsCredentialStore()
+        assert s.prefix.startswith("PPE-Detector-TEST-")          # güvenlik: yalnız test ad alanı
+        for cid in s.list_ids():
+            s.delete(cid)
+    except Exception:                                            # noqa: BLE001
+        pass
+
+
+atexit.register(_purge_test_credentials)
 
 
 def wait_until(cond, timeout=5.0, step=0.01):

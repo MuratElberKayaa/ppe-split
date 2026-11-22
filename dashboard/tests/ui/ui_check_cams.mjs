@@ -115,7 +115,7 @@ await check("Ekle formu: parola alanı YOK, kimlik bilgisinin dedektörde nasıl
   await fill({ camera_id: "cam_new" });
   const s = await ev(`return { pw: document.querySelectorAll("#cmForm input[type=password]").length,
     hint: document.getElementById("cmCredVar").textContent, focus: document.activeElement.name };`);
-  assert(s.pw === 0 && s.hint === "CAMERA_CRED_cam_new=kullanici:parola", JSON.stringify(s));
+  assert(s.pw === 0 && s.hint === "python camconfig.py set-credential cam_new", JSON.stringify(s));
 });
 await check("Bağlantı testi (sahte RTSP, gerçek SSRF politikası): sunucu yanıt verdi, kimlik doğrulama istiyor", async () => {
   await fill({ name: "Yeni kamera", site: "B blok", host: info.rtsp_host, port: String(info.rtsp_port), path: "/s1" });
