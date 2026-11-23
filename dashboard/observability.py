@@ -154,16 +154,19 @@ class OpsMiddleware:
 # ---------------------------------------------------------------- dedektör sağlık özeti (beyaz liste)
 STATES = {"starting", "connected", "disconnected", "reconnecting", "ended", "stopped"}
 FLAGS = {"camera_disconnected", "no_signal", "frozen", "stalled", "lagging", "unevaluated_persons",
-         "unevaluated_long"}
+         "unevaluated_long", "stale_frames", "frames_dropped"}
 REASONS = {"warmup", "low_conf", "too_small", "edge"}
 OUTBOX_STATES = {"ok", "backoff", "paused_auth", "paused_incompatible"}
 OUTBOX_WARNINGS = {"high_watermark", "pending_age", "dead_letters", "quarantine", "disk_write_errors",
                    "disk_free_low", "memory_fallback", "delivery_paused", "messages_lost", "outbox_unreadable"}
 _NUM_HEALTH = ("uptime_sec", "proc_fps", "source_fps", "vid_stride", "lag_sec", "last_frame_age_sec", "frame_ms_p95",
-               "inference_ms_p95", "reconnects", "fps_window", "expected_fps")
+               "inference_ms_p95", "reconnects", "fps_window", "expected_fps",
+               # FAZ 07-A.1 kare tazeliği (yalnız 'fresh' politikasında dolu; aksi None)
+               "frame_age_sec", "frame_age_p95_sec", "drop_ratio", "stale_drops")
 # FAZ 07-A: gecikmenin dayanağı (dosya zaman çizelgesi = ölçülmüş; nominal FPS varsayımı = tahmini) ve ölçüm kaynağı
 # (sentetik/benchmark ölçümler üretimde ölçülmüş gibi gösterilmez)
-LAG_BASES = {"file_timeline", "synthetic_timeline", "nominal_fps_assumed"}
+LAG_BASES = {"file_timeline", "synthetic_timeline", "nominal_fps_assumed", "host_frame_age"}
+FRAME_POLICIES = {"fresh", "fifo", "file"}
 ORIGINS = {"production", "benchmark", "synthetic"}
 _NUM_COVERAGE = ("visible", "decided", "analyzing", "stale_decision", "track_frames", "track_frames_unevaluated",
                  "track_frames_analyzing", "tracks_closed_never_evaluated", "never_evaluated_max_sec",
@@ -189,6 +192,7 @@ def sanitize_health(h) -> dict | None:
     out["state"] = h.get("state") if h.get("state") in STATES else None
     out["lag_basis"] = h.get("lag_basis") if h.get("lag_basis") in LAG_BASES else None
     out["origin"] = h.get("origin") if h.get("origin") in ORIGINS else None
+    out["frame_policy"] = h.get("frame_policy") if h.get("frame_policy") in FRAME_POLICIES else None
     out["flags"] = _vocab(h.get("flags"), FLAGS)
     cov = h.get("coverage") if isinstance(h.get("coverage"), dict) else {}
     out["coverage"] = {k: _num(cov.get(k)) for k in _NUM_COVERAGE}

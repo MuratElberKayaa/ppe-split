@@ -59,6 +59,12 @@ FREEZE_WARN_SEC = float(os.getenv("FREEZE_WARN_SEC", 10.0))   # bu kadar süre b
 LONG_UNEVALUATED_SEC = float(os.getenv("LONG_UNEVALUATED_SEC", 10.0))   # bu kadar süredir karar alamayan kişi
 STALL_WARN_SEC = float(os.getenv("STALL_WARN_SEC", 5.0))      # bağlıyken bu kadar süre hiç kare gelmedi: 'stalled'
 NO_SIGNAL_STD = 2.0                                  # küçültülmüş griden std < 2: tek renk kare (sinyal yok)
+# FAZ 07-A.1 (yalnız LIVE_FRAME_POLICY=fresh kaynaklarda): son FRESH_WINDOW_SEC içinde yük kaynaklı atılan kare oranı
+# (kuyruk taşması + bayat) >= DROP_WARN_RATIO ise 'frames_dropped'; bayat kare atıldıysa veya sonuç yaşı sınırı aştıysa
+# 'stale_frames'. Eşikler test ortamı başlangıç değerleridir (üretim standardı değil; rapor §9).
+FRESH_WINDOW_SEC = float(os.getenv("FRESH_WINDOW_SEC", 10.0))
+DROP_WARN_RATIO = float(os.getenv("DROP_WARN_RATIO", 0.10))
+FRESHNESS_SCHEMA = "ppe.frame-freshness/1"
 
 
 def gate_reasons(box, conf, frame_wh) -> tuple:
@@ -175,6 +181,8 @@ class CameraTelemetry:
     """Tek kameranın ölçümleri. Üretici (run_once) thread'inden güncellenir; snapshot() başka thread'den okunabilir."""
     STAGES = ("frame_ms", "wait_ms", "preprocess_ms", "inference_ms", "postprocess_ms", "bytetrack_ms", "match_ms",
               "monitor_ms", "render_ms", "submit_ms", "source_wait_ms", "decision_ms", "event_to_outbox_ms")
+    ACC_KEYS = ("source_frames_read", "stride_skips", "frames_decoded", "decode_failures", "queue_overflow", "stale",
+                "dequeued")
 
     def __init__(self, camera_id: str, *, device: str | None = None, window: int = LATENCY_WINDOW,
                  clock=time.monotonic, wall=time.time, sample_resources: bool = True, environ=None):
@@ -219,6 +227,20 @@ class CameraTelemetry:
         self.last_frame_mono = None
         self._write_lock = threading.Lock()
         self._flusher = None
+        # FAZ 07-A.1 kare tazeliği (yalnız 'fresh' politikalı canlı kaynakta dolu). Sayaçlar bu süreç örneğine aittir;
+        # run bitince okuyucu sayaçları 'acc_total'a eklenir (yeniden bağlanmada toplam sürer, yeniden başlatmada sıfır).
+        self.fresh = {"requested": None, "effective": None, "reason": None, "max_age_sec": None, "gap_warn_sec": None,
+                      "capacity": None}
+        self.reader = None
+        self.acc_total = {k: 0 for k in self.ACC_KEYS}
+        self.acc_bp_sec = 0.0
+        self.age_result = deque(maxlen=window)          # çekim(host okuma) -> sonuç (çıkarım+karar bitti), sn
+        self.age_dequeue = deque(maxlen=window)         # host okuma -> kuyruktan alınma, sn
+        self.fresh_counts = {"late_results": 0, "discontinuities": 0}
+        self.fresh_max_gap = 0.0
+        self.last_fresh_read = None
+        self.last_valid_wall = None
+        self.acc_samples = deque(maxlen=4096)           # (mono, çözülen, yük düşmesi, bayat) — pencere oranı için
 
     # ------------------------------------------------ yaşam döngüsü
     def set_output(self, path) -> None:
@@ -262,6 +284,82 @@ class CameraTelemetry:
         with self.lock:
             self.queue["mode"], self.queue["capacity"] = mode, capacity
 
+    # ------------------------------------------------ FAZ 07-A.1 kare tazeliği
+    def set_frame_policy(self, requested: str, effective: str, reason: str, cfg: dict | None = None) -> None:
+        """Run başında: istenen ve uygulanan politika (fifo | fresh) + neden (sabit sözlük)."""
+        cfg = cfg or {}
+        with self.lock:
+            self.fresh.update(requested=requested, effective=effective, reason=reason,
+                              max_age_sec=cfg.get("max_age_sec") if effective == "fresh" else None,
+                              gap_warn_sec=cfg.get("gap_warn_sec") if effective == "fresh" else None,
+                              capacity=cfg.get("capacity") if effective == "fresh" else None)
+            self.last_fresh_read = None                 # yeni run: kareler arası boşluk run'lar arasında hesaplanmaz
+
+    def attach_reader(self, reader) -> None:
+        """'fresh' run'ının okuyucusu (stats() sağlar). Sayaçları snapshot'ta canlı okunur."""
+        with self.lock:
+            self.reader = reader
+
+    def detach_reader(self) -> None:
+        """Run sonu: okuyucu sayaçları süreç örneği toplamına eklenir (aynı instance_id içinde; çift sayım yok)."""
+        with self.lock:
+            r, self.reader = self.reader, None
+            if r is None:
+                return
+            st = r.stats()
+            for k in self.ACC_KEYS:
+                self.acc_total[k] += int(st.get(k) or 0)
+            self.acc_bp_sec += float(st.get("backpressure_sec") or 0.0)
+
+    def _acc_now(self) -> dict:
+        """Kilit altında: toplam + canlı run sayaçları."""
+        out = dict(self.acc_total)
+        bp, active, depth = self.acc_bp_sec, False, None
+        if self.reader is not None:
+            st = self.reader.stats()
+            for k in self.ACC_KEYS:
+                out[k] += int(st.get(k) or 0)
+            bp += float(st.get("backpressure_sec") or 0.0)
+            active, depth = bool(st.get("backpressure_active")), st.get("queue_depth")
+        out["backpressure_sec"], out["backpressure_active"], out["queue_depth_now"] = round(bp, 3), active, depth
+        return out
+
+    def _acc_sample(self, now) -> None:
+        a = self._acc_now()
+        self.acc_samples.append((now, a["frames_decoded"], a["queue_overflow"] + a["stale"], a["stale"]))
+
+    def fresh_result(self, *, read_mono: float, deq_mono: float | None, done_mono: float) -> float:
+        """Taze kare işlendi (çıkarım + karar bitti). Üç zaman da OKUYUCUNUN saatindendir (framesource: perf_counter);
+        telemetrinin kendi saatiyle karıştırılmaz. Döner: sonuç anındaki kare yaşı (sn)."""
+        with self.lock:
+            age = max(0.0, done_mono - read_mono)
+            self.age_result.append(age)
+            if deq_mono is not None:
+                self.age_dequeue.append(max(0.0, deq_mono - read_mono))
+            mx = self.fresh.get("max_age_sec")
+            if mx is not None and age > mx:
+                self.fresh_counts["late_results"] += 1
+            gw = self.fresh.get("gap_warn_sec")
+            if self.last_fresh_read is not None:
+                gap = read_mono - self.last_fresh_read
+                self.fresh_max_gap = max(self.fresh_max_gap, gap)
+                if gw is not None and gap > gw:
+                    self.fresh_counts["discontinuities"] += 1
+            self.last_fresh_read = read_mono
+            self.last_valid_wall = self.wall() - age     # gözlem anı (host okuma) — duvar saati yalnız gösterim için
+            self._acc_sample(self.clock())               # pencere oranı telemetri saatinde (ayrı seri)
+        return age
+
+    def _window_drop(self, now) -> dict:
+        """Kilit altında: son FRESH_WINDOW_SEC içindeki yük kaynaklı düşme oranı ve bayat kare artışı."""
+        self._acc_sample(now)
+        s = [x for x in self.acc_samples if now - x[0] <= FRESH_WINDOW_SEC]
+        if len(s) < 2 or s[-1][0] - s[0][0] < 1.0:
+            return {"ratio": None, "stale_in_window": None, "window_sec": FRESH_WINDOW_SEC}
+        dec, drop, stale = s[-1][1] - s[0][1], s[-1][2] - s[0][2], s[-1][3] - s[0][3]
+        return {"ratio": round(drop / dec, 4) if dec > 0 else None, "stale_in_window": stale,
+                "window_sec": round(s[-1][0] - s[0][0], 1)}
+
     def queue_depth(self, depth: int | None) -> None:
         if depth is None:
             return
@@ -297,8 +395,10 @@ class CameraTelemetry:
             self._set_state("reconnecting")
 
     # ------------------------------------------------ kare
-    def frame(self, *, t, frame, persons, statuses, stage_ms: dict, events=()):
-        """Bir karenin ölçümleri. persons: [(pid, box, conf)], statuses: PPEMonitor.update çıktısı."""
+    def frame(self, *, t, frame, persons, statuses, stage_ms: dict, events=(), lag_sec=None):
+        """Bir karenin ölçümleri. persons: [(pid, box, conf)], statuses: PPEMonitor.update çıktısı.
+        lag_sec: FAZ 07-A.1 'fresh' politikasında ölçülen kare yaşı (host okuma -> sonuç); verilmezse zaman çizelgesi
+        farkı (07-A tanımı) kullanılır."""
         now = self.clock()
         sig = _signal(frame)
         W, H = self.run["width"] or 0, self.run["height"] or 0
@@ -326,7 +426,8 @@ class CameraTelemetry:
                     self.run["startup_sec"] = round(now - self.run["started_mono"], 3)
                     self.startup.append(self.run["startup_sec"])
             # gecikme: ilk kareden bu yana geçen gerçek süre - işlenen kaynak süresi (birikme; başlangıç hariç)
-            self.lag.append((now - self.run["first_mono"]) - (t - self.run["first_t"]))
+            self.lag.append(float(lag_sec) if lag_sec is not None
+                            else (now - self.run["first_mono"]) - (t - self.run["first_t"]))
             self._fps_n += 1
             if now - self._fps_tick >= 1.0:
                 self.proc_fps = round(self._fps_n / (now - self._fps_tick), 2)
@@ -464,6 +565,21 @@ class CameraTelemetry:
         lag = list(self.lag)
         q = self.queue
         timings = {k: perfstats.summarize(v) for k, v in self.timings.items()}
+        fresh_on = self.fresh.get("effective") == "fresh"
+        acc = self._acc_now() if fresh_on else None
+        frames = {"processed": self.frames["processed"],
+                  "source_consumed_est": self.frames["source_consumed_est"],
+                  "skipped_stride": self.frames["skipped_stride"],
+                  "dropped_load": 0 if kind == "file" else None,
+                  "dropped_load_basis": ("file_loader_never_drops" if kind == "file" else
+                                         "not_observable_in_loader" if kind else None),
+                  "no_signal_frames": self.counters["no_signal_frames"],
+                  "source_lost": self.counters.get("source_lost", 0),
+                  "reconnect_attempts": self.counters["reconnect_attempts"],
+                  "source_open_failures": self.counters["source_open_failures"]}
+        if fresh_on:                                    # FAZ 07-A.1: okuyucu sayar (tahmin değil, ölçüm)
+            frames.update(source_consumed_est=acc["source_frames_read"], skipped_stride=acc["stride_skips"],
+                          dropped_load=acc["queue_overflow"] + acc["stale"], dropped_load_basis="fresh_queue_counted")
         return {
             "schema": PERF_SCHEMA, "instance_id": self.instance_id, "origin": self.origin, "profile": self.profile,
             "clock": "monotonic",
@@ -476,25 +592,65 @@ class CameraTelemetry:
                     # kare düşürmüyorsa (stream_buffer) geçerli, 'latest_only' modunda alt sınırdır.
                     "input_consumed_est": round(fw["rate"] * stride, 3) if fw["rate"] is not None else None,
                     "basis": "processed_frames_in_window"},
-            "frames": {"processed": self.frames["processed"],
-                       "source_consumed_est": self.frames["source_consumed_est"],
-                       "skipped_stride": self.frames["skipped_stride"],
-                       "dropped_load": 0 if kind == "file" else None,
-                       "dropped_load_basis": ("file_loader_never_drops" if kind == "file" else
-                                              "not_observable_in_loader" if kind else None),
-                       "no_signal_frames": self.counters["no_signal_frames"],
-                       "source_lost": self.counters.get("source_lost", 0),
-                       "reconnect_attempts": self.counters["reconnect_attempts"],
-                       "source_open_failures": self.counters["source_open_failures"]},
+            "frames": frames,
             "queue": {"mode": q["mode"], "capacity": q["capacity"],
                       "depth": perfstats.summarize(q["depth"], (50, 95)), "depth_max": q["max"]},
             "latency_ms": timings,
             "lag_sec": {"current": round(lag[-1], 3) if lag else None, **perfstats.summarize(lag, (50, 95, 99)),
-                        "basis": ("file_timeline" if kind == "file" else "synthetic_timeline" if kind == "synthetic"
+                        "basis": ("host_frame_age" if fresh_on else "file_timeline" if kind == "file"
+                                  else "synthetic_timeline" if kind == "synthetic"
                                   else "nominal_fps_assumed" if kind else None)},
+            "accounting": self._accounting(kind, acc),
+            "freshness": self._freshness(now, fresh_on),
             "sampling": {"method": "sliding_window", "window_frames": self.window,
                          "fps_window_sec": PERF_FPS_WINDOW_SEC, "note": perfstats.SAMPLING_NOTE},
         }
+
+    def _accounting(self, kind, acc) -> dict:
+        """FAZ 07-A.1 kare muhasebesi (kilit altında). Gözlenemeyen sayaç None + neden; 0 uydurulmaz."""
+        processed = self.frames["processed"]
+        if acc is not None:
+            return {"basis": "fresh_reader_counted",
+                    "source_frames_observed": acc["source_frames_read"], "frames_decoded": acc["source_frames_read"],
+                    "frames_retrieved": acc["frames_decoded"], "stride_skips": acc["stride_skips"],
+                    "queue_overflow_drops": acc["queue_overflow"], "stale_drops": acc["stale"],
+                    "submitted_to_inference": acc["dequeued"], "processed_ok": processed,
+                    "decode_failures": acc["decode_failures"],
+                    "upstream_drops": None, "upstream_drops_basis": "not_observable_ffmpeg_socket_camera",
+                    "queue_depth_now": acc["queue_depth_now"], "backpressure_sec": acc["backpressure_sec"],
+                    "backpressure_active": acc["backpressure_active"]}
+        unobs = None if kind != "file" else 0
+        return {"basis": "file_loader_sync" if kind == "file" else "ultralytics_loader_not_observable" if kind
+                else None,
+                "source_frames_observed": self.frames["source_consumed_est"] if kind == "file" else None,
+                "frames_decoded": self.frames["source_consumed_est"] if kind == "file" else None,
+                "frames_retrieved": processed if kind == "file" else None,
+                "stride_skips": self.frames["skipped_stride"] if kind == "file" else None,
+                "queue_overflow_drops": unobs, "stale_drops": unobs, "submitted_to_inference": processed,
+                "processed_ok": processed, "decode_failures": None,
+                "upstream_drops": unobs, "upstream_drops_basis": "file_never_drops" if kind == "file"
+                else "not_observable_in_loader" if kind else None,
+                "queue_depth_now": None, "backpressure_sec": None, "backpressure_active": None}
+
+    def _freshness(self, now, fresh_on) -> dict:
+        """FAZ 07-A.1 kare tazeliği sözleşmesi (kilit altında). Saat: host monotonic; cihaz çekim zamanı DEĞİL."""
+        f = self.fresh
+        out = {"schema": FRESHNESS_SCHEMA, "requested": f["requested"], "effective": f["effective"],
+               "reason": f["reason"], "clock": "host_monotonic_read",
+               "note": "kare yaşı = host okuma -> sonuç; kamera/ağ tamponundaki süre dahil DEĞİL",
+               "max_age_sec": f["max_age_sec"], "queue_capacity": f["capacity"], "gap_warn_sec": f["gap_warn_sec"],
+               "age_at_result_sec": None, "age_at_dequeue_sec": None, "current_age_sec": None,
+               "last_valid_analysis_at": None, "late_results": None, "discontinuities": None, "max_gap_sec": None,
+               "window": None}
+        if not fresh_on:
+            return out
+        ar = list(self.age_result)
+        out.update(age_at_result_sec=perfstats.summarize(ar), age_at_dequeue_sec=perfstats.summarize(
+            self.age_dequeue), current_age_sec=round(ar[-1], 3) if ar else None,
+            last_valid_analysis_at=_iso(self.last_valid_wall) if self.last_valid_wall else None,
+            late_results=self.fresh_counts["late_results"], discontinuities=self.fresh_counts["discontinuities"],
+            max_gap_sec=round(self.fresh_max_gap, 3), window=self._window_drop(now))
+        return out
 
     def compact(self) -> dict:
         """Dashboard'a kare meta'sıyla giden küçük özet (yalnız sayılar ve sabit sözlük değerleri)."""
@@ -521,7 +677,9 @@ class CameraTelemetry:
                 # FAZ 07-A: dashboard performans satırı (yalnız sayılar ve sabit sözlük değerleri)
                 "fps_window": s["perf"]["fps"]["processed_window"],
                 "expected_fps": s["perf"]["fps"]["expected_processed"],
-                "lag_basis": s["perf"]["lag_sec"]["basis"], "origin": s["perf"]["origin"]}
+                "lag_basis": s["perf"]["lag_sec"]["basis"], "origin": s["perf"]["origin"],
+                # FAZ 07-A.1 kare tazeliği (yalnız sayılar + sabit sözlük; 'fresh' değilse yaş/oran None)
+                **_compact_fresh(s["perf"], s["run"].get("source_kind"))}
 
     def flush(self, force: bool = False) -> None:
         if self.out_path is None:
@@ -559,7 +717,27 @@ def health_flags(s: dict) -> list:
         flags.append("unevaluated_persons")
     if s["coverage"].get("open_unevaluated_long"):
         flags.append("unevaluated_long")                   # >= LONG_UNEVALUATED_SEC karar alamayan kişi var
+    fr = (s.get("perf") or {}).get("freshness") or {}
+    if fr.get("effective") == "fresh" and s["state"] == "connected":
+        win = fr.get("window") or {}
+        cur, mx = fr.get("current_age_sec"), fr.get("max_age_sec")
+        if (win.get("stale_in_window") or 0) > 0 or (cur is not None and mx is not None and cur > mx):
+            flags.append("stale_frames")                   # eski kare atıldı / sonuç yaşı sınırı aştı
+        if win.get("ratio") is not None and win["ratio"] >= DROP_WARN_RATIO:
+            flags.append("frames_dropped")                 # analiz kapasitesi kaynak hızının altında
     return flags
+
+
+def _compact_fresh(perf: dict, kind) -> dict:
+    fr = perf.get("freshness") or {}
+    pol = "fresh" if fr.get("effective") == "fresh" else "file" if kind == "file" else "fifo" if kind else None
+    if pol != "fresh":
+        return {"frame_policy": pol, "frame_age_sec": None, "frame_age_p95_sec": None, "drop_ratio": None,
+                "stale_drops": None}
+    ar = fr.get("age_at_result_sec") or {}
+    return {"frame_policy": pol, "frame_age_sec": fr.get("current_age_sec"), "frame_age_p95_sec": ar.get("p95"),
+            "drop_ratio": (fr.get("window") or {}).get("ratio"),
+            "stale_drops": (perf.get("accounting") or {}).get("stale_drops")}
 
 
 def _signal(frame):

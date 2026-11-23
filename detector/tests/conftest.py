@@ -36,6 +36,8 @@ os.environ["PPE_CREDENTIAL_NAMESPACE"] = f"PPE-Detector-TEST-{os.getpid()}-{int(
 _CRED_TMP = tempfile.mkdtemp(prefix="ppe-cred-test-")
 os.environ["PPE_CREDENTIAL_AUDIT_DIR"] = _CRED_TMP
 os.environ.pop("CAMERA_CREDENTIAL_SOURCE", None)
+for _k in ("LIVE_FRAME_POLICY", "LIVE_QUEUE_CAPACITY", "LIVE_MAX_FRAME_AGE_SEC", "LIVE_GAP_WARN_SEC"):
+    os.environ.pop(_k, None)                                     # FAZ 07-A.1: varsayılan (fifo) politika ile test
 atexit.register(shutil.rmtree, _CRED_TMP, True)
 
 

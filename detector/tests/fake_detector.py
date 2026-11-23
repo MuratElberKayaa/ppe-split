@@ -181,6 +181,8 @@ def _perf_loop(cid, opts, stop, sender, lock, health, sd):
     import numpy as np
     import telemetry
     p = opts["perf"]
+    if p.get("policy") == "fresh":                              # FAZ 07-A.1: gerçek framesource okuyucusu
+        return _perf_loop_fresh(cid, opts, stop, sender, lock, sd)
     src_fps, stride = float(p.get("fps", 10)), int(p.get("stride", 1))
     infer_ms, jitter = float(p.get("infer_ms", 10)), float(p.get("jitter_ms", 0))
     events_every = int(p.get("events_every", 0))
@@ -236,6 +238,110 @@ def _perf_loop(cid, opts, stop, sender, lock, health, sd):
                 st["event_to_outbox_ms"] = (end - inf_done) * 1e3   # dedektörle aynı: çıkarım bitti -> outbox
             tel.timings_add(st)
     finally:
+        if stop.is_set():
+            tel.run_ended("interrupted")
+            if sender is not None:
+                sender.close(2.0)
+            if lock is not None:
+                lock.release()
+            emitted.close()
+    sys.exit(0)
+
+
+class _PacedCap:
+    """Gerçek zamanlı sahte canlı kaynak (OpenCV VideoCapture arayüzü): grab() bir sonraki kare zamanına kadar bekler
+    (kamera tüketiciyi beklemez — okuyucu geride kalırsa kareler gecikmeden ardışık okunur)."""
+
+    def __init__(self, fps, stop, seed=7):
+        import numpy as np
+        self.period, self.next, self.stop = 1.0 / fps, time.perf_counter(), stop
+        self.rng = np.random.default_rng(seed)
+
+    def grab(self):
+        self.next += self.period
+        d = self.next - time.perf_counter()
+        if d > 0:
+            time.sleep(d)
+        _alive_budget()
+        return not self.stop.is_set()
+
+    def retrieve(self):
+        return True, self.rng.integers(0, 255, (72, 128, 3), dtype="uint8")
+
+    def release(self):
+        pass
+
+
+def _perf_loop_fresh(cid, opts, stop, sender, lock, sd):
+    """FAZ 07-A.1 Profil A 'fresh': aynı bilinen yük, ama kaynak GERÇEK framesource.LiveFrameReader (sınırlı kuyruk,
+    en eskiyi at, yaş kapısı) ile okunur ve telemetri 'fresh' muhasebesini (gerçek kod) doldurur."""
+    import random as _random
+
+    import framesource
+    import telemetry
+    p = opts["perf"]
+    src_fps, stride = float(p.get("fps", 10)), int(p.get("stride", 1))
+    infer_ms, jitter = float(p.get("infer_ms", 10)), float(p.get("jitter_ms", 0))
+    events_every = int(p.get("events_every", 0))
+    cfg = framesource.policy_config({"LIVE_FRAME_POLICY": "fresh",
+                                     "LIVE_QUEUE_CAPACITY": str(p.get("capacity", 2)),
+                                     "LIVE_MAX_FRAME_AGE_SEC": str(p.get("max_age_sec", 1.0))})
+    rng = _random.Random(p.get("seed", 7))
+    health = _outbox_dir() / f"{cid}.health.json"
+    tel = telemetry.CameraTelemetry(cid, device="cpu", sample_resources=True)
+    tel.set_output(health)
+    tel.start_flusher()
+    run_id = str(uuid.uuid4())
+    tel.run_started(run_id, loop=1, source_kind="synthetic", fps=src_fps, width=128, height=72, vid_stride=stride)
+    tel.set_frame_policy("fresh", "fresh", "synthetic_live_bench", cfg)
+    tel.set_queue_mode("fresh_bounded", cfg["capacity"])
+    reader = framesource.LiveFrameReader(_PacedCap(src_fps, stop, p.get("seed", 7)), stride=stride,
+                                         capacity=cfg["capacity"], max_age_sec=cfg["max_age_sec"], camera_id=cid,
+                                         session_id=run_id, instance_id=tel.instance_id,
+                                         source_kind="synthetic").start()
+    tel.attach_reader(reader)
+    emitted = open(sd / f"perf_emitted_{cid}_{os.getpid()}.txt", "a", encoding="utf-8")
+    t_start = time.monotonic()
+    pc = time.perf_counter
+    t_base, idx = None, 0
+    try:
+        loop_end = pc()
+        for pkt in reader.frames(stop):
+            _alive_budget()
+            ex = opts.get("worker_exit_after")
+            if ex is not None and time.monotonic() - t_start >= ex:
+                emitted.close()
+                os._exit(int(opts.get("worker_exit_code", 1)))
+            got = pc()
+            busy = max(0.0, infer_ms + (rng.uniform(-jitter, jitter) if jitter else 0.0))
+            time.sleep(busy / 1e3)
+            inf_done = pc()
+            idx += 1
+            if t_base is None:
+                t_base = pkt.read_mono - stride / src_fps
+            t = pkt.read_mono - t_base                           # detector._process ile aynı: host okuma zamanı
+            events = []
+            if events_every and idx % events_every == 0:
+                events = [{"event_id": str(uuid.uuid4()), "run_id": run_id, "incident_id": str(uuid.uuid4()),
+                           "camera_id": cid, "type": "start", "t": round(t, 2), "pid": idx, "missing": ["helmet"]}]
+            age = tel.fresh_result(read_mono=pkt.read_mono, deq_mono=pkt.deq_mono, done_mono=pc())
+            tel.queue_depth(pkt.depth_at_deq)
+            tel.frame(t=t, frame=pkt.image, persons=[], statuses={}, stage_ms={}, events=events, lag_sec=age)
+            if events and sender is not None:
+                sender.submit(None, {}, events)
+                for e in events:
+                    emitted.write(e["event_id"] + "\n")
+                emitted.flush()
+            end = pc()
+            st = {"source_wait_ms": (got - loop_end) * 1e3, "inference_ms": (inf_done - got) * 1e3,
+                  "frame_ms": (end - loop_end) * 1e3, "submit_ms": (end - inf_done) * 1e3}
+            if events:
+                st["event_to_outbox_ms"] = (end - inf_done) * 1e3
+            tel.timings_add(st)
+            loop_end = pc()
+    finally:
+        reader.close(2.0)
+        tel.detach_reader()
         if stop.is_set():
             tel.run_ended("interrupted")
             if sender is not None:

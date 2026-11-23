@@ -222,14 +222,23 @@ class IncidentTracker:
             self.unclosed_overflow += 1
 
 
-def enrich_event(ev: dict, *, run_id: str, camera_id: str, tracker: IncidentTracker) -> dict:
+def utc_iso(ts: float) -> str:
+    """Duvar saati (epoch sn) -> utc_now_iso ile aynı biçim."""
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def enrich_event(ev: dict, *, run_id: str, camera_id: str, tracker: IncidentTracker,
+                 observed_at: float | None = None) -> dict:
     """PPEMonitor olayına kalıcı kimlikleri ekler (yeni dict döner; mevcut alanlar korunur).
-    missing doğrulaması tracker'a dokunmadan önce yapılır; ProtocolError durumunda durum değişmez."""
+    missing doğrulaması tracker'a dokunmadan önce yapılır; ProtocolError durumunda durum değişmez.
+    observed_at (FAZ 07-A.1, yalnız 'fresh' politikası): karenin host'ta okunduğu duvar saati; verilirse occurred_at
+    işlenme anı yerine gözlem anıdır. Verilmezse davranış öncekiyle aynı (işlenme anı)."""
     kind = ev.get("type")
     mh, mv = missing_flags(kind, ev.get("missing", ""))
     iid, orphan = tracker.assign(kind, int(ev["pid"]))
     out = dict(ev, event_id=new_id(), run_id=run_id, camera_id=camera_id, incident_id=iid,
-               occurred_at=utc_now_iso(), missing_helmet=mh, missing_vest=mv)
+               occurred_at=utc_now_iso() if observed_at is None else utc_iso(observed_at),
+               missing_helmet=mh, missing_vest=mv)
     if orphan:
         out["orphan"] = True
     return out

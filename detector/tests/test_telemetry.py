@@ -271,8 +271,11 @@ def test_frame_payload_carries_compact_health_once_per_second(_prod):
     assert set(h) == {"state", "uptime_sec", "proc_fps", "source_fps", "vid_stride", "lag_sec", "last_frame_age_sec",
                       "frame_ms_p95", "inference_ms_p95", "flags", "coverage", "reconnects",
                       # FAZ 07-A performans satırı (dashboard observability.sanitize_health beyaz listesi)
-                      "fps_window", "expected_fps", "lag_basis", "origin"}
+                      "fps_window", "expected_fps", "lag_basis", "origin",
+                      # FAZ 07-A.1 kare tazeliği (fifo canlıda ölçülemez -> None, 0 değil)
+                      "frame_policy", "frame_age_sec", "frame_age_p95_sec", "drop_ratio", "stale_drops"}
     assert h["lag_basis"] == "nominal_fps_assumed" and h["origin"] == "production"
+    assert h["frame_policy"] == "fifo" and h["frame_age_sec"] is None and h["drop_ratio"] is None
     assert h["coverage"]["visible"] == 1 and h["state"] == "connected"
     assert "S3cr3t" not in json.dumps(h) and "rtsp" not in json.dumps(h)
 

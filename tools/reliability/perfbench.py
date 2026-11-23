@@ -238,10 +238,12 @@ def _stop_supervisor(tmp: Path, env: dict, p: subprocess.Popen) -> None:
 
 
 def fake_plan(cams: list, seconds: float, *, fps: float, stride: int, infer_ms: float, jitter_ms: float,
-              events_every: int, scenario: str) -> dict:
+              events_every: int, scenario: str, policy: str = "fifo", capacity: int = 2,
+              max_age_sec: float = 1.0) -> dict:
     base = {"watch": "real", "cams": cams, "camlock": True,
             "perf": {"fps": fps, "stride": stride, "infer_ms": infer_ms, "jitter_ms": jitter_ms,
-                     "events_every": events_every},
+                     "events_every": events_every, "policy": policy, "capacity": capacity,
+                     "max_age_sec": max_age_sec},
             "outbox": {"send_timeout": 1.0}}
     if scenario == "worker_restart":
         base["workers"] = {cams[0]: [{"worker_exit_after": round(seconds / 3, 1)}, {}]}
@@ -261,7 +263,8 @@ def run_fake(a, out: Path) -> dict:
     cams = [f"cam{i + 1}" for i in range(a.cams)]
     res = {"profile": "A", "scenario": a.scenario, "cameras": cams, "seconds": a.seconds,
            "synthetic": {"source_fps": a.fps, "stride": a.stride, "infer_ms": a.infer_ms, "jitter_ms": a.jitter_ms,
-                         "events_every": a.events_every},
+                         "events_every": a.events_every, "policy": a.policy, "capacity": a.capacity,
+                         "max_age_sec": a.max_age},
            "claim": "ölçüm araçlarının doğruluğu ve süreç gözlemlenebilirliği; model kapasitesi DEĞİL"}
     pf = preflight("fake", a.cams, out)
     res["preflight"] = pf
@@ -273,12 +276,13 @@ def run_fake(a, out: Path) -> dict:
     (tmp / "state").mkdir()
     sink = Sink().start()
     plan = fake_plan(cams, a.seconds, fps=a.fps, stride=a.stride, infer_ms=a.infer_ms, jitter_ms=a.jitter_ms,
-                     events_every=a.events_every, scenario=a.scenario)
+                     events_every=a.events_every, scenario=a.scenario, policy=a.policy, capacity=a.capacity,
+                     max_age_sec=a.max_age)
     env = dict(os.environ)
     env.update(DETECTOR_ENV_FILE="none", OUTBOX_DIR=str(tmp / "outbox"), FAKE_STATE_DIR=str(tmp / "state"),
                FAKE_PLAN=json.dumps([plan]), FAKE_MAX_LIFETIME=str(int(a.seconds + 180)),
                FAKE_DASHBOARD_URL=sink.url, HEALTH_EVERY="1", PPE_PERF_ORIGIN="synthetic",
-               PPE_BENCH_PROFILE=f"A-{a.scenario}", PPE_CAMERA_LOCK_DIR=str(tmp / "camlocks"),
+               PPE_BENCH_PROFILE=f"A-{a.scenario}-{a.policy}", PPE_CAMERA_LOCK_DIR=str(tmp / "camlocks"),
                PYTHONIOENCODING="utf-8", CAMERA_RECOVERY_BACKOFF_BASE_SEC="0.5", CAMERA_RECOVERY_BACKOFF_MAX_SEC="1",
                CAMERA_RECOVERY_BACKOFF_JITTER="0", CAMERA_RECOVERY_MIN_AVAILABLE_MB="0")
     assert_env_isolated(env, context="perfbench")
@@ -375,11 +379,14 @@ def fake_checks(res: dict, a) -> list:
         bad_delta = [k for v in inst.values() for k, d in (v.get("frames_delta") or {}).items() if d is None]
         checks.append({"check": f"{cid}_counters_monotonic_within_instance", "unmeasurable": bad_delta[:5],
                        "ok": not bad_delta})
-        if a.scenario == "overload":
+        flags_seen = (longest or {}).get("flags_seen") or []
+        if a.scenario == "overload" and a.policy == "fifo":
             lag = ((longest or {}).get("lag_sec") or {})
             checks.append({"check": f"{cid}_overload_lag_grows_and_flagged", "lag_last": lag.get("last"),
-                           "flags": (longest or {}).get("flags_seen"),
-                           "ok": (lag.get("last") or 0) > 1.0 and "lagging" in ((longest or {}).get("flags_seen") or [])})
+                           "flags": flags_seen,
+                           "ok": (lag.get("last") or 0) > 1.0 and "lagging" in flags_seen})
+        if a.policy == "fresh":                            # FAZ 07-A.1
+            checks += fresh_checks(cid, longest or {}, a)
     if a.scenario == "worker_restart" and len(res["cameras"]) > 1:
         others = [cams.get(cid, {}).get("instances") for cid in res["cameras"][1:]]
         checks.append({"check": "other_cameras_not_restarted", "instances": others, "ok": all(i == 1 for i in others)})
@@ -392,6 +399,35 @@ def fake_checks(res: dict, a) -> list:
     checks.append({"check": "collector_bounded", "writer": cs.get("writer_last"),
                    "ok": (cs.get("writer_last") or {}).get("dropped", 0) == 0})
     return checks
+
+
+def fresh_checks(cid: str, inst: dict, a) -> list:
+    """FAZ 07-A.1 'fresh' politikası: muhasebe dengesi, yaş sınırı, doğru bayraklar (yanlış HEALTHY yok)."""
+    acc, fr = inst.get("accounting_last") or {}, inst.get("freshness_last") or {}
+    flags = inst.get("flags_seen") or []
+    out = []
+    ret, sub, ov, st = (acc.get(k) for k in ("frames_retrieved", "submitted_to_inference", "queue_overflow_drops",
+                                              "stale_drops"))
+    bal = None if None in (ret, sub, ov, st) else ret - (sub + ov + st)
+    out.append({"check": f"{cid}_fresh_accounting_balanced", "retrieved": ret, "submitted": sub, "overflow": ov,
+                "stale": st, "residual_queue_or_inflight": bal,
+                "ok": bal is not None and 0 <= bal <= (a.capacity + 2)})
+    out.append({"check": f"{cid}_fresh_upstream_drops_not_claimed", "upstream_drops": acc.get("upstream_drops"),
+                "ok": acc.get("upstream_drops") is None})
+    ar = (fr.get("age_at_result_sec") or {})
+    lim = a.max_age + a.infer_ms / 1e3 + 0.1
+    out.append({"check": f"{cid}_fresh_age_bounded", "age_p99_sec": ar.get("p99"), "age_max_sec": ar.get("max"),
+                "limit_sec": round(lim, 3), "ok": ar.get("max") is not None and ar["max"] <= lim})
+    overloaded = a.infer_ms > 1000.0 * a.stride / a.fps
+    if a.scenario == "overload" or overloaded:
+        out.append({"check": f"{cid}_fresh_overload_flagged_not_healthy", "flags": flags,
+                    "drops": ov, "ok": "frames_dropped" in flags and (ov or 0) > 0})
+    else:
+        out.append({"check": f"{cid}_fresh_normal_no_drop_flag", "flags": flags,
+                    "ok": "frames_dropped" not in flags and "stale_frames" not in flags})
+    out.append({"check": f"{cid}_fresh_lag_basis_measured", "basis": (inst.get("lag_sec") or {}).get("basis"),
+                "ok": (inst.get("lag_sec") or {}).get("basis") == "host_frame_age"})
+    return out
 
 
 # ---------------------------------------------------------------- Profil B1: yalnız kod çözme
@@ -532,6 +568,9 @@ def main(argv=None) -> int:
     f.add_argument("--events-every", type=int, default=25)
     f.add_argument("--interval", type=float, default=2.0)
     f.add_argument("--warmup", type=float, default=8.0)
+    f.add_argument("--policy", choices=("fifo", "fresh"), default="fifo")     # FAZ 07-A.1
+    f.add_argument("--capacity", type=int, default=2)
+    f.add_argument("--max-age", type=float, default=1.0)
     d = sub.add_parser("decode")
     d.add_argument("--videos", default="V1,V2,V3")
     d.add_argument("--strides", type=lambda s: [int(x) for x in s.split(",")], default=[1, 2])
@@ -544,7 +583,7 @@ def main(argv=None) -> int:
         r = preflight(a.profile, a.cams, OUT)
         print(json.dumps(r, ensure_ascii=False, indent=1))
         return EXIT[r["decision"]]
-    tag = {"fake": f"perfA_{getattr(a, 'scenario', '')}_{getattr(a, 'cams', '')}cam", "decode": "perfB1_decode",
+    tag = {"fake": f"perfA_{getattr(a, 'scenario', '')}_{getattr(a, 'cams', '')}cam_{getattr(a, 'policy', '')}", "decode": "perfB1_decode",
            "model": "perfB2_model", "rtsp": "perfC_rtsp"}[a.cmd]
     out = OUT / f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}_{tag}"
     out.mkdir(parents=True, exist_ok=True)

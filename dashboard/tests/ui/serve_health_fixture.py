@@ -84,6 +84,11 @@ def _payload(cid, status, state, flags=()):
     if state == "connected":                         # FAZ 07-A performans satırı (sentetik ölçüm olarak işaretli)
         health.update(fps_window=12.4, expected_fps=12.5, lag_sec=0.3, lag_basis="nominal_fps_assumed",
                       origin="synthetic")
+        # FAZ 07-A.1 kare tazeliği: cam_deg 'fresh' politikası (ölçülmüş yaş + atlanan kare), diğerleri sıralı (fifo)
+        health.update(frame_policy="fifo")
+        if cid == "cam_deg":
+            health.update(frame_policy="fresh", frame_age_sec=0.18, frame_age_p95_sec=0.24, drop_ratio=0.34,
+                          stale_drops=2)
     return {"cam": cid, "name": CAMS[cid], "meta": {
         "source": f"rtsp://admin:UiS3cret@10.9.9.9/{cid}", "source_kind": "rtsp", "fps": 25.0, "width": 1280,
         "height": 720, "status": status, "error": None, "loop": 1, "proc_fps": 12.0, "health": health},

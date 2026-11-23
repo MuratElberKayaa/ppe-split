@@ -598,6 +598,10 @@ function healthText(c) {
   if (f.includes("stalled")) return ["down", "Kameradan kare gelmiyor (akış takıldı) — bu kamera izlenemiyor"];
   const parts = [];
   if (f.includes("lagging") && h.lag_sec != null) parts.push(`gecikme ${h.lag_sec.toFixed(1)} sn`);
+  /* FAZ 07-A.1: eski kare atıldı / yük nedeniyle kare atlanıyor (yalnız 'fresh' politikalı canlı kaynak) */
+  if (f.includes("stale_frames")) parts.push("eski kareler analiz edilmeden atlandı");
+  if (f.includes("frames_dropped"))
+    parts.push(h.drop_ratio != null ? `karelerin %${Math.round(h.drop_ratio * 100)}'i atlanıyor` : "kareler atlanıyor");
   const cov = h && h.coverage;
   if (cov && cov.analyzing > 0) {
     const why = Object.entries(cov.analyzing_by_reason || {}).filter(([, n]) => n > 0)
@@ -1444,6 +1448,8 @@ const HR_TR = {
   frozen: "Kamera bağlı ancak görüntü donmuş görünüyor.",
   stalled: "Kamera bağlı görünüyor ancak yeni kare gelmiyor.",
   lagging: "Görüntü analizi gerçek zamanın gerisinde kalıyor.",
+  stale_frames: "Kamera bağlı ancak işlenen görüntüler çok eski; eski kareler analiz edilmeden atlandı. Bu sürede ihlal tespiti güncel değil.",
+  frames_dropped: "Kamera bağlı ancak analiz kapasitesi görüntü hızına yetişmiyor; karelerin bir kısmı değerlendirilmeden atlanıyor (izleme kapsamı düştü).",
   analysis_hung: "Görüntü analizi yanıt vermiyor; otomatik kurtarma devrede.",
   delivery: "Analiz çalışıyor ancak ihlal kayıtları panele gecikmeli iletiliyor (kayıtlar dedektörde korunuyor).",
   dashboard_not_receiving: "Analiz çalışıyor ancak bu panele görüntü ve veri ulaşmıyor.",
@@ -1509,6 +1515,21 @@ function techDetails(obj) {
 /* FAZ 07-A analiz hızı: ölçüm niteliği (Ölçüldü / Eski veri / Ölçüm yok) ve gecikmenin dayanağı (ölçüldü / tahmini)
    açıkça yazılır; test/benchmark ölçümü "TEST VERİSİ" olarak işaretlenir. Gecikme uçtan uca alarm süresi değildir. */
 const PQ_TR = { measured: "Ölçüldü", stale: "Eski veri", unavailable: "Ölçüm yok" };
+/* FAZ 07-A.1 kare tazeliği: kare yaşı = dedektörün kareyi okuduğu an -> analiz sonucu (kamera/ağ gecikmesi dahil
+   değil). Sıralı kuyrukta (varsayılan) ölçülemez; 0 veya "güncel" GÖSTERİLMEZ. */
+function freshText(f, base) {
+  if (!f || f.quality === "unavailable") return "Ölçüm yok";
+  if (f.quality === "not_observable") return "Ölçülemiyor (sıralı işleme kuyruğu; işlenen karenin yaşı bilinmiyor)";
+  if (f.quality === "not_applicable") return "Kayıtlı video (canlı görüntü değil)";
+  const parts = [];
+  if (f.frame_age_sec != null)
+    parts.push(`kare yaşı ${f.frame_age_sec.toFixed(2)} sn` + (f.frame_age_p95_sec != null ? ` (p95 ${f.frame_age_p95_sec.toFixed(2)})` : ""));
+  if (f.drop_ratio != null) parts.push(`atlanan kare %${Math.round(f.drop_ratio * 100)} (son 10 sn)`);
+  if (f.stale_drops) parts.push(`${f.stale_drops} eski kare atıldı`);
+  let s = (parts.join(" · ") || "–") + ` · ${PQ_TR[f.quality] || "–"}`;
+  if (f.measured_age_sec != null) s += ` (${fmtAgo(agoNow(f.measured_age_sec, base))})`;
+  return s;
+}
 function perfText(p, base) {
   if (!p || !PQ_TR[p.quality] || p.quality === "unavailable")
     return "Ölçüm yok" + (p && p.reason === "not_processing" ? " (görüntü işlenmiyor)" : "");
@@ -1532,6 +1553,7 @@ function healthCard(c) {
     ["Son sinyal", whenText(c.signal_age_sec, base)],
     ["Son başarılı görüntü işleme", whenText(c.last_frame_age_sec, base)],
     ["Analiz hızı", perfText(c.performance, base)],
+    ["Kare tazeliği", freshText(c.frame_freshness, base)],
     ["Son yeniden başlatma", restart],
     left != null && ["Sonraki deneme", `${left} sn içinde`],
     c.breaker && c.breaker !== "closed" && ["Devre kesici", c.breaker === "open" ? "Açık (yeniden başlatma askıda)" : "Yarı açık (tek deneme)"],

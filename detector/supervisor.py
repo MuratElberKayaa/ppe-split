@@ -131,7 +131,9 @@ RestartPolicy = runstate.RestartPolicy
 
 # ---------------------------------------------------------------- sağlık
 OK, INFO, DEGRADED, CRITICAL = "ok", "info", "degraded", "critical"
-SIGNAL_FLAGS = ("no_signal", "frozen", "lagging", "stalled")
+# FAZ 07-A.1: stale_frames (eski kare atıldı / sonuç yaşı sınırı aştı), frames_dropped (yük nedeniyle kare atılıyor)
+# yalnız LIVE_FRAME_POLICY=fresh kaynaklarda üretilir; bağlı kamera bu durumda HEALTHY gösterilmez.
+SIGNAL_FLAGS = ("no_signal", "frozen", "lagging", "stalled", "stale_frames", "frames_dropped")
 
 # FAZ 05-B normalize sağlık etiketleri (operatör/dashboard için; ayrıntılı 'state' + 'severity' korunur).
 HEALTHY, H_DEGRADED, DISCONNECTED, RESTARTING, FATAL, UNKNOWN = \

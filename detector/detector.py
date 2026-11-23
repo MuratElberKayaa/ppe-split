@@ -44,6 +44,7 @@ import camconfig
 import camlock
 import camwatch
 import detector_env
+import framesource
 import outbox as outbox_mod
 import ppe_core as core
 import protocol
@@ -72,6 +73,9 @@ VID_STRIDE = int(os.getenv("VID_STRIDE", 1))       # her N. kareyi işle
 JPEG_QUALITY = int(os.getenv("JPEG_QUALITY", 80))
 STREAM_WIDTH = int(os.getenv("STREAM_WIDTH", 960))
 BUFFER = os.getenv("BUFFER", "1") == "1"            # canlı akışta kareleri sırayla kuyruğa al (donmayı önler)
+# FAZ 07-A.1: canlı kaynak kare politikası. Varsayılan 'fifo' = önceki davranış (Ultralytics LoadStreams, BUFFER).
+# 'fresh' yalnız açıkça verilirse VE kaynak türü kesin canlıysa (rtsp/webcam) uygulanır; bkz. framesource.py.
+LIVE_CFG = framesource.policy_config()
 SEND_TIMEOUT = float(os.getenv("SEND_TIMEOUT", 5))      # dashboard HTTP isteği zaman aşımı (sn)
 EVENT_QUEUE_MAX = int(os.getenv("EVENT_QUEUE_MAX", 2000))  # kamera başına bellekteki en fazla bekleyen olay
 DRAIN_TIMEOUT = float(os.getenv("DRAIN_TIMEOUT", 10))   # kapanışta kuyruğu boşaltmak için en fazla bekleme (sn)
@@ -259,13 +263,28 @@ def run_once(model, cid, name, source, sender, loop_no, stop=None):
     extra = {"stream_buffer": True} if (BUFFER and not is_file) else {}   # canlı akış/kamera: kare kaybını önle
     run_status, end_reason, error, progress = "error", "exception", None, {"t": 0.0, "frames": 0}
     tel.run_started(run_id, loop=loop_no, source_kind=kind, fps=fps, width=W, height=H, vid_stride=VID_STRIDE)
+    # FAZ 07-A.1: politika yalnız açıkça 'fresh' istenmişse ve kaynak kesin canlıysa değişir (aksi hâlde önceki yol)
+    policy, why = framesource.effective_policy(LIVE_CFG, kind, is_file)
+    tel.set_frame_policy(LIVE_CFG["policy"], policy, why, LIVE_CFG)
+    if LIVE_CFG["policy"] == "fresh" and policy != "fresh" and loop_no == 1:
+        print(f"[{cid}] BİLGİ: LIVE_FRAME_POLICY=fresh bu kaynakta uygulanmadı ({why}); sıralı işleme sürüyor.",
+              flush=True)
     # FAZ 07-A: kaynak -> çıkarım kuyruğu (Ultralytics LoadStreams 30 karelik tampon; dosyada kuyruk yok)
-    tel.set_queue_mode("file_sync" if is_file else "stream_buffer" if extra else "latest_only",
-                       None if is_file else 30 if extra else 1)
+    if policy == "fresh":
+        tel.set_queue_mode("fresh_bounded", LIVE_CFG["capacity"])
+    else:
+        tel.set_queue_mode("file_sync" if is_file else "stream_buffer" if extra else "latest_only",
+                           None if is_file else 30 if extra else 1)
+    reader = None
     try:
-        results = model.track(source=src, stream=True, persist=True, tracker=TRACKER,
-                              conf=CONF, imgsz=IMGSZ, device=DEVICE, vid_stride=VID_STRIDE,
-                              verbose=False, **extra)
+        if policy == "fresh":
+            reader = open_live_reader(src, cid, run_id, tel.instance_id, kind)
+            tel.attach_reader(reader)
+            results = fresh_track(model, reader, stop)
+        else:
+            results = model.track(source=src, stream=True, persist=True, tracker=TRACKER,
+                                  conf=CONF, imgsz=IMGSZ, device=DEVICE, vid_stride=VID_STRIDE,
+                                  verbose=False, **extra)
         _process(model, cid, results, fps, W, H, is_file, meta, monitor, tracker, sender, run_id, stop, progress,
                  tel)
         run_status, end_reason = classify_end(stop is not None and stop.is_set(), is_file, n_frames,
@@ -278,6 +297,9 @@ def run_once(model, cid, name, source, sender, loop_no, stop=None):
         raise
     finally:
         t = progress["t"]
+        if reader is not None:                   # okuyucu durur; sayaçları süreç örneği toplamına eklenir
+            reader.close()
+            tel.detach_reader()
         tel.run_ended(run_status, error)
         tracker.close_all("run_end", t)          # açık kalan incident'lar: sahte end üretilmez, raporda listelenir
         report = [{"pid": int(pid), "first": round(s["first"], 1), "last": round(s["last"], 1),
@@ -292,6 +314,29 @@ def run_once(model, cid, name, source, sender, loop_no, stop=None):
                               "unclosed_incidents": tracker.unclosed,
                               "unclosed_overflow": tracker.unclosed_overflow, "orphan_events": tracker.orphans})
     return {"status": run_status, "end_reason": end_reason, "frames": progress["frames"]}
+
+
+def open_live_reader(src, cid, run_id, instance_id, kind, opener=None):
+    """FAZ 07-A.1 'fresh': kaynağı kendi okuyucu thread'imizle açar (Ultralytics LoadStreams kullanılmaz)."""
+    cap = (opener or cv2.VideoCapture)(src)
+    if not cap.isOpened():
+        try:
+            cap.release()
+        except Exception:                        # noqa: BLE001
+            pass
+        raise ConnectionError("canlı kaynak açılamadı")
+    return framesource.LiveFrameReader(cap, stride=VID_STRIDE, capacity=LIVE_CFG["capacity"],
+                                       max_age_sec=LIVE_CFG["max_age_sec"], camera_id=cid, session_id=run_id,
+                                       instance_id=instance_id, source_kind=kind).start()
+
+
+def fresh_track(model, reader, stop=None):
+    """Taze kareleri tek tek YOLO + ByteTrack'e verir. persist=True: takip durumu kareler arasında korunur (Ultralytics
+    numpy girdide tek takipçi yuvası kullanır; akış modundaki ile aynı ByteTrack sınıfı ve ayarları). Döner: (r, pkt)."""
+    for pkt in reader.frames(stop):
+        res = model.track(source=pkt.image, persist=True, tracker=TRACKER, conf=CONF, imgsz=IMGSZ, device=DEVICE,
+                          verbose=False)
+        yield res[0], pkt
 
 
 def classify_end(stopped: bool, is_file: bool, n_frames: float, frames_read: int, disturbed: bool) -> tuple:
@@ -332,17 +377,29 @@ def _send_offline(cid, name, source, sender, tel, reason):
 def _process(model, cid, results, fps, W, H, is_file, meta, monitor, tracker, sender, run_id, stop, progress,
              tel=None):
     """Kare döngüsü (YOLO + ByteTrack + PPEMonitor). Karar mantığı değişmedi; olaylar burada kimlik kazanır.
-    FAZ 9: aşama süreleri ve kapsam telemetry'ye yazılır (yalnız ölçüm; kararları etkilemez)."""
+    FAZ 9: aşama süreleri ve kapsam telemetry'ye yazılır (yalnız ölçüm; kararları etkilemez).
+    FAZ 07-A.1: results öğesi (r, FramePacket) ise ('fresh' politikası) karar saati t = karenin host OKUMA zamanı
+    (run başına göre, monotonic). Kare atıldığında kare sayısından türetilen zaman (idx*stride/fps) gerçek zamanın
+    gerisine düşer ve PPEMonitor pencerelerini (WINDOW_SEC, STALE_SEC, REALERT_SEC) gerçek zamanda uzatır; okuma
+    zamanı ise kanıtı gerçek zamanda yaşlandırır. Olayın occurred_at'i işlenme anı değil gözlem (okuma) anıdır.
+    Sıralı (fifo/dosya) yolda t ve occurred_at öncekiyle aynıdır."""
     wall0, tick, n_tick = time.time(), time.time(), 0
     tel = tel or telemetry.for_camera(cid, device=DEVICE)
     stage = {}
     pc = time.perf_counter
     loop_end = pc()
-    for idx, r in enumerate(results, start=1):
+    t_base = None
+    for idx, item in enumerate(results, start=1):
+        r, pkt = item if isinstance(item, tuple) else (item, None)
         got = pc()
         if stop is not None and stop.is_set():
             return
-        t = idx * VID_STRIDE / fps
+        if pkt is None:
+            t = idx * VID_STRIDE / fps
+        else:
+            if t_base is None:                   # ilk kare t = stride/fps (sıralı yolla aynı başlangıç)
+                t_base = pkt.read_mono - VID_STRIDE / fps
+            t = pkt.read_mono - t_base
         progress["t"] = t
         progress["frames"] = idx
         frame = r.orig_img.copy()
@@ -377,7 +434,8 @@ def _process(model, cid, results, fps, W, H, is_file, meta, monitor, tracker, se
         events = []
         for e in raw_events:                     # kimlikler olay doğduğu anda verilir; retry'da değişmez
             try:
-                e = protocol.enrich_event(e, run_id=run_id, camera_id=cid, tracker=tracker)
+                e = protocol.enrich_event(e, run_id=run_id, camera_id=cid, tracker=tracker,
+                                          observed_at=None if pkt is None else pkt.read_wall)
             except protocol.ProtocolError as exc:
                 print(f"[{cid}] HATA: olay sözleşme dışı, gönderilmedi: {exc}", flush=True)
                 continue
@@ -407,8 +465,13 @@ def _process(model, cid, results, fps, W, H, is_file, meta, monitor, tracker, se
         parts = [stage_ms[k] for k in ("preprocess_ms", "inference_ms", "postprocess_ms", "bytetrack_ms")]
         if all(isinstance(p, (int, float)) for p in parts):
             stage_ms["source_wait_ms"] = max(0.0, stage_ms["wait_ms"] - sum(parts))
-        tel.queue_depth(telemetry.loader_queue_depth(model))
-        tel.frame(t=t, frame=r.orig_img, persons=persons, statuses=statuses, stage_ms={}, events=events)
+        if pkt is None:
+            tel.queue_depth(telemetry.loader_queue_depth(model))
+            age = None
+        else:                                    # FAZ 07-A.1: okuma -> karar bitti (aynı saat: okuyucunun)
+            tel.queue_depth(pkt.depth_at_deq)
+            age = tel.fresh_result(read_mono=pkt.read_mono, deq_mono=pkt.deq_mono, done_mono=pc())
+        tel.frame(t=t, frame=r.orig_img, persons=persons, statuses=statuses, stage_ms={}, events=events, lag_sec=age)
 
         s3 = pc()
         jpg = encode(draw(frame, persons, statuses, helmet_map, vest_map))

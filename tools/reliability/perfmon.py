@@ -334,6 +334,11 @@ def _summary(d) -> dict | None:
     return {k: num(d.get(k)) for k in ("n", "p50", "p95", "p99", "max")}
 
 
+ACCOUNTING = ("source_frames_observed", "frames_decoded", "frames_retrieved", "stride_skips", "queue_overflow_drops",
+              "stale_drops", "submitted_to_inference", "processed_ok", "decode_failures", "upstream_drops",
+              "backpressure_sec")
+
+
 def camera_from_health(h: dict, file_age_sec: float | None) -> dict | None:
     cid = h.get("camera_id")
     if not isinstance(cid, str) or not _CAM_RE.match(cid):
@@ -345,6 +350,9 @@ def camera_from_health(h: dict, file_age_sec: float | None) -> dict | None:
     lat = perf.get("latency_ms") if isinstance(perf.get("latency_ms"), dict) else {}
     lag = perf.get("lag_sec") if isinstance(perf.get("lag_sec"), dict) else {}
     res = h.get("resources") if isinstance(h.get("resources"), dict) else {}
+    acc = perf.get("accounting") if isinstance(perf.get("accounting"), dict) else {}
+    fr2 = perf.get("freshness") if isinstance(perf.get("freshness"), dict) else {}
+    win = fr2.get("window") if isinstance(fr2.get("window"), dict) else {}
     inst = perf.get("instance_id")
     return {"camera_id": cid, "pid": num(h.get("pid")), "state": code(h.get("state")),
             "file_age_sec": num(file_age_sec, 2),
@@ -362,6 +370,15 @@ def camera_from_health(h: dict, file_age_sec: float | None) -> dict | None:
             "latency_ms": {k: _summary(lat.get(k)) for k in STAGES if isinstance(lat.get(k), dict)},
             "lag_sec": {"current": num(lag.get("current")), **(_summary(lag) or {}), "basis": code(lag.get("basis"))},
             "flags": [f for f in (h.get("flags") or []) if code(f)][:16] if isinstance(h.get("flags"), list) else [],
+            # FAZ 07-A.1: kare muhasebesi + tazelik (beyaz liste; yalnız sayılar ve sabit sözlük)
+            "accounting": {"basis": code(acc.get("basis")),
+                           **{k: num(acc.get(k)) for k in ACCOUNTING}},
+            "freshness": {"effective": code(fr2.get("effective")), "reason": code(fr2.get("reason")),
+                          "current_age_sec": num(fr2.get("current_age_sec")),
+                          "age_at_result_sec": _summary(fr2.get("age_at_result_sec")),
+                          "late_results": num(fr2.get("late_results")),
+                          "discontinuities": num(fr2.get("discontinuities")),
+                          "max_gap_sec": num(fr2.get("max_gap_sec")), "drop_ratio_window": num(win.get("ratio"))},
             "resources": {"rss_mb": num(res.get("rss_mb")), "cpu_percent": num(res.get("cpu_percent")),
                           "torch_reserved_mb": num(res.get("torch_reserved_mb")),
                           "gpu_status": code(res.get("gpu_status"))}}
@@ -713,11 +730,13 @@ def _cameras(use: list) -> dict:
                          "frames_delta": deltas, "frames_last": fr1,
                          "lag_sec": {"last": lagv[-1] if lagv else None, "max": max((v for v in lagv if v is not None),
                                                                                     default=None),
+                                     **_pcts(lagv, (50, 95)),
                                      "slope_per_hour": _slope_per_hour([m for m, c in pts if c in ok], lagv),
                                      "basis": (last.get("lag_sec") or {}).get("basis")},
                          "latency_ms_last_window": last.get("latency_ms"), "queue": last.get("queue"),
                          "flags_seen": sorted({f for _, c in pts for f in (c.get("flags") or [])}),
                          "delivery_last": last.get("delivery"),
+                         "accounting_last": last.get("accounting"), "freshness_last": last.get("freshness"),
                          "worker_rss_mb": _pcts([(c.get("resources") or {}).get("rss_mb") for _, c in pts])}
         out[cid] = {"instances": len(per), "restarts_observed": max(0, len(per) - 1), "by_instance": per}
     return out

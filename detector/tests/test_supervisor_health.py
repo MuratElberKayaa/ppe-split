@@ -357,3 +357,15 @@ def test_overall_health_transitions_through_camera_restart(tmp_path):
     e.health("camB", pid=PID_B, bump=3)
     seq.append(overall_health("running", e.ev(22.0))[0])
     assert seq == [HEALTHY, H_DEGRADED, HEALTHY]
+
+
+def test_fresh_policy_flags_make_connected_camera_degraded_not_healthy(tmp_path):
+    """FAZ 07-A.1: bağlı kamerada eski kare atıldı / yük nedeniyle kare atılıyor -> 'healthy' DEĞİL (degraded)."""
+    from supervisor import H_DEGRADED, camera_health
+    for flags in (("stale_frames",), ("frames_dropped",), ("stale_frames", "frames_dropped")):
+        e = Env(tmp_path)
+        e.manifest()
+        e.health(flags=flags + ("unevaluated_persons",))
+        cam = e.ev(20.0)["cameras"]["camA"]
+        assert cam["state"] == "ok" and cam["severity"] == "degraded" and set(cam["flags"]) == set(flags)
+        assert camera_health(cam) == H_DEGRADED

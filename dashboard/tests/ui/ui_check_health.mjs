@@ -149,6 +149,14 @@ await check("Analiz hızı (07-A): ölçüm niteliği, tahmini birikme, TEST VER
   assert(t.disc.includes("Analiz hızıÖlçüm yok (görüntü işlenmiyor)"), t.disc);
   assert(t.unk.includes("Analiz hızıÖlçüm yok") && !/kare\/sn/.test(t.unk), t.unk);
 });
+await check("Kare tazeliği (07-A.1): ölçülen yaş + atlanan kare; sıralı kuyrukta 'Ölçülemiyor'; bağlantı yokken 'Ölçüm yok'", async () => {
+  const t = await ev(`const card = id => document.querySelector('#hlList .hl-card[data-camera="' + id + '"]');
+    return { ok: card("cam_ok").querySelector("dl").textContent, deg: card("cam_deg").querySelector("dl").textContent,
+             disc: card("cam_disc").querySelector("dl").textContent };`);
+  assert(/Kare tazeliğikare yaşı 0\.18 sn \(p95 0\.24\) · atlanan kare %34 \(son 10 sn\) · 2 eski kare atıldı · Ölçüldü \(\d+ sn önce\)/.test(t.deg), t.deg);
+  assert(t.ok.includes("Kare tazeliğiÖlçülemiyor (sıralı işleme kuyruğu") && !/kare yaşı/.test(t.ok), t.ok);
+  assert(t.disc.includes("Kare tazeliğiÖlçüm yok"), t.disc);
+});
 await check("Süreç gözetimi şeridi: güncel; admin teknik ayrıntıyı (oturum kimliği) görür", async () => {
   const s = await ev(`return { txt: document.getElementById("hlSup").textContent,
     tech: document.querySelectorAll("details.hl-tech").length };`);

@@ -60,7 +60,7 @@ SUP_STATES = ("starting", "running", "backoff", "circuit_open", "waiting_memory"
 DET_STATES = ("running", "not_running", "stopped", "unknown")
 SEVERITIES = ("ok", "info", "degraded", "critical")
 BREAKER = ("closed", "open", "half_open")
-SIGNAL_FLAGS = ("no_signal", "frozen", "stalled", "lagging")
+SIGNAL_FLAGS = ("no_signal", "frozen", "stalled", "stale_frames", "lagging", "frames_dropped")   # öncelik sırası
 # Fatal neden kodu -> kategori (detector/runstate.FATAL_CODES, RestartPolicy, supervisor preflight)
 FATAL_REASONS = {"restart_storm": "restart_limit_reached", "config_invalid": "configuration",
                  "python_not_found": "configuration", "entry_not_found": "configuration",
@@ -68,7 +68,8 @@ FATAL_REASONS = {"restart_storm": "restart_limit_reached", "config_invalid": "co
                  "outbox_unavailable": "outbox_unavailable", "instance_conflict": "instance_conflict",
                  "camera_lock_unavailable": "camera_lock_unavailable", "all_cameras_failed": "restart_limit_reached"}
 # API'nin döndürebileceği neden kategorileri (arayüz bunları Türkçe metne çevirir; ham kod yalnız admin'e).
-CATEGORIES = ("camera_unreachable", "no_signal", "frozen", "stalled", "lagging", "analysis_hung", "delivery",
+CATEGORIES = ("camera_unreachable", "no_signal", "frozen", "stalled", "lagging", "stale_frames", "frames_dropped",
+              "analysis_hung", "delivery",
               "dashboard_not_receiving", "supervisor_unavailable", "worker_crash", "restart_backoff",
               "restart_suppressed", "insufficient_memory", "restart_limit_reached", "configuration", "start_failed",
               "model_unavailable", "outbox_unavailable", "instance_conflict", "camera_lock_unavailable", "starting",
@@ -537,6 +538,41 @@ def performance(ingest: dict | None, ing: dict | None) -> dict:
     return out
 
 
+FRAME_POLICIES = ("fresh", "fifo", "file")
+
+
+def frame_freshness(ingest: dict | None, ing: dict | None) -> dict:
+    """FAZ 07-A.1 kare tazeliği satırı (yalnız /ingest/frame sağlık özetinden).
+    quality: measured ('fresh' politikası; dedektör host okuma -> sonuç yaşını ölçer) | stale (son bilinen değer, güncel
+    veri yok) | not_observable (sıralı 'fifo' canlı kuyruk: kare yaşı ölçülemez, yalnız tahmini birikme vardır) |
+    not_applicable (dosya kaynağı) | unavailable (veri yok / görüntü işlenmiyor — 0 gösterilmez).
+    last_analysis_age_sec: son işlenen karenin yaşı (dashboard saati + dedektör bildirimi). Kare yaşı kameranın çekim
+    anına göre DEĞİLDİR (kamera/ağ tamponu dahil değil)."""
+    out = {"quality": "unavailable", "policy": None, "frame_age_sec": None, "frame_age_p95_sec": None,
+           "drop_ratio": None, "stale_drops": None, "last_analysis_age_sec": None, "measured_age_sec": None}
+    if ing is None:
+        return out
+    h = ingest.get("health") if isinstance(ingest.get("health"), dict) else {}
+    pol = h.get("frame_policy") if h.get("frame_policy") in FRAME_POLICIES else None
+    out.update(policy=pol, measured_age_sec=ing["age"], last_analysis_age_sec=ing.get("frame_age"))
+    if h.get("state") != "connected" and ing["freshness"] != "stale":
+        return out
+    if pol == "fifo":
+        out["quality"] = "not_observable"
+        return out
+    if pol == "file":
+        out["quality"] = "not_applicable"
+        return out
+    if pol != "fresh":
+        return out
+    sd = h.get("stale_drops")
+    out.update(quality="stale" if ing["freshness"] == "stale" else "measured",
+               frame_age_sec=_pnum(h.get("frame_age_sec")), frame_age_p95_sec=_pnum(h.get("frame_age_p95_sec")),
+               drop_ratio=_pnum(h.get("drop_ratio")),
+               stale_drops=sd if isinstance(sd, int) and not isinstance(sd, bool) and sd >= 0 else None)
+    return out
+
+
 def evaluate_camera(cid: str, view: dict, ingest: dict | None, now: float, ingest_stale_sec: float) -> dict:
     doc = view["doc"] if view["freshness"] == "fresh" else None
     sc = doc["cameras"].get(cid) if doc else None
@@ -585,6 +621,7 @@ def evaluate_camera(cid: str, view: dict, ingest: dict | None, now: float, inges
         out.update(reason="no_recent_data", source="supervisor", freshness=view["freshness"],
                    data_age_sec=view["age_sec"])
     out["performance"] = performance(ingest, ing)
+    out["frame_freshness"] = frame_freshness(ingest, ing)
     out["technical"] = tech
     return out
 
