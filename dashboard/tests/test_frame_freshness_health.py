@@ -63,7 +63,9 @@ def test_supervisor_degraded_label_maps_new_flags(flags, reason):
 def test_fresh_policy_is_measured():
     f = fresh(ing(frame_policy="fresh", frame_age_sec=0.12, frame_age_p95_sec=0.2, drop_ratio=0.33, stale_drops=2))
     assert f == {"quality": "measured", "policy": "fresh", "frame_age_sec": 0.12, "frame_age_p95_sec": 0.2,
-                 "drop_ratio": 0.33, "stale_drops": 2, "last_analysis_age_sec": 0.7, "measured_age_sec": 0.5}
+                 "drop_ratio": 0.33, "stale_drops": 2, "last_analysis_age_sec": 0.7, "measured_age_sec": 0.5,
+                 "capture_latency": "unknown", "arrival_delay_sec": None, "arrival_quality": "unavailable",
+                 "queue_backlog_min_sec": None}
 
 
 def test_fifo_live_is_not_observable_never_zero():
@@ -135,3 +137,63 @@ def test_freshness_in_api_scoped_degraded_and_secret_free(api, no_feed):
     admin = api.get("/api/health/cameras").json()
     c2 = next(x for x in admin["cameras"] if x["camera_id"] == "cam2")
     assert c2["frame_freshness"]["quality"] == "not_observable"
+
+
+# ---------------------------------------------------------------- FAZ 07-A.2: zaman semantiği ve kanıt ayrımı
+@pytest.mark.parametrize("kw", [dict(frame_policy="fresh", frame_age_sec=0.1), dict(frame_policy="fifo"),
+                                dict(frame_policy="file"), dict(state="reconnecting"), dict(age=60, frame_policy="fresh")])
+def test_capture_latency_always_unknown(kw):
+    assert fresh(ing(**kw))["capture_latency"] == "unknown"
+    assert fresh(None)["capture_latency"] == "unknown"
+
+
+def test_arrival_delay_only_with_validated_source_pts():
+    f = fresh(ing(frame_policy="fresh", frame_age_sec=0.1, arrival_delay_sec=0.4, source_timestamp="pts"))
+    assert (f["arrival_delay_sec"], f["arrival_quality"]) == (0.4, "source_pts_relative")
+    f = fresh(ing(frame_policy="fresh", frame_age_sec=0.1, arrival_delay_sec=0.4, source_timestamp="none"))
+    assert (f["arrival_delay_sec"], f["arrival_quality"]) == (None, "unavailable")
+
+
+def test_fifo_backlog_lower_bound_shown_but_age_not_observable():
+    f = fresh(ing(frame_policy="fifo", queue_backlog_min_sec=1.2, frame_age_sec=0.0))
+    assert f["quality"] == "not_observable" and f["queue_backlog_min_sec"] == 1.2 and f["frame_age_sec"] is None
+
+
+def test_sanitize_health_new_timing_fields():
+    h = ops.sanitize_health({"state": "connected", "arrival_delay_sec": 0.3, "queue_backlog_min_sec": 1.2,
+                             "source_timestamp": "pts"})
+    assert (h["arrival_delay_sec"], h["queue_backlog_min_sec"], h["source_timestamp"]) == (0.3, 1.2, "pts")
+    bad = ops.sanitize_health({"arrival_delay_sec": "1", "source_timestamp": "ntp://x"})
+    assert bad["arrival_delay_sec"] is None and bad["source_timestamp"] is None
+
+
+def _ev(ingest, now=1000.0):
+    i = ch.ingest_state(ingest, now, 20.0) if ingest else None
+    return ch.evidence(ingest, i, ch.performance(ingest, i), ch.frame_freshness(ingest, i))
+
+
+def test_evidence_separates_connection_analysis_freshness_and_latency():
+    e = _ev(ing(fps_window=12.0, frame_policy="fresh", frame_age_sec=0.1))
+    assert (e["connection"], e["analysis"], e["host_freshness"], e["capture_latency"]) == \
+        ("connected", "running", "measured", "unknown")
+    e = _ev(ing(fps_window=12.0, frame_policy="fifo"))
+    assert (e["connection"], e["analysis"], e["host_freshness"]) == ("connected", "running", "not_observable")
+    e = _ev(ing(fps_window=12.0, frame_policy="fresh", flags=["frames_dropped"]))
+    assert e["analysis"] == "degraded" and e["connection"] == "connected"
+    e = _ev(ing(state="reconnecting", frame_policy="fresh"))
+    assert (e["connection"], e["analysis"]) == ("lost", "not_running")
+    e = _ev(ing(age=60, fps_window=12.0, frame_policy="fresh"))
+    assert (e["connection"], e["analysis"], e["host_freshness"]) == ("unknown", "unknown", "stale")
+    e = _ev(None)
+    assert (e["connection"], e["analysis"], e["host_freshness"], e["capture_latency"]) == \
+        ("unknown", "unknown", "unavailable", "unknown")
+
+
+def test_evidence_in_api_for_scoped_roles(api, no_feed):
+    _post(api, "cam1", fps_window=12.0, frame_policy="fresh", frame_age_sec=0.1, source_timestamp="pts",
+          arrival_delay_sec=0.0)
+    c = _client("viewer", ["cam1"])
+    cam = c.get("/api/health/cameras").json()["cameras"][0]
+    assert cam["evidence"] == {"connection": "connected", "analysis": "running", "host_freshness": "measured",
+                               "capture_latency": "unknown", "telemetry_age_sec": cam["evidence"]["telemetry_age_sec"]}
+    assert "S3cr3tPw" not in json.dumps(cam)

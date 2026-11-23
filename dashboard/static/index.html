@@ -1517,15 +1517,29 @@ function techDetails(obj) {
 const PQ_TR = { measured: "Ölçüldü", stale: "Eski veri", unavailable: "Ölçüm yok" };
 /* FAZ 07-A.1 kare tazeliği: kare yaşı = dedektörün kareyi okuduğu an -> analiz sonucu (kamera/ağ gecikmesi dahil
    değil). Sıralı kuyrukta (varsayılan) ölçülemez; 0 veya "güncel" GÖSTERİLMEZ. */
+/* FAZ 07-A.2: bağlantı, analiz ve görüntü tazeliği kanıtı ayrı; kamera->analiz gecikmesi kameradan zaman damgası
+   gelmediği için bilinmez (kare yaşı bu bilgisayarda ölçülür; kamera ve ağ gecikmesi dahil değildir). */
+const EV_CONN = { connected: "var", lost: "yok", starting: "başlatılıyor" };
+const EV_AN = { running: "çalışıyor", degraded: "sorunlu", not_running: "çalışmıyor" };
+const EV_FR = { measured: "bu bilgisayarda ölçüldü", stale: "eski veri", not_observable: "ölçülemiyor",
+                not_applicable: "kayıtlı video" };
+function evidenceText(e) {
+  if (!e) return "Bilgi yok";
+  return `Bağlantı: ${EV_CONN[e.connection] || "bilinmiyor"} · Analiz: ${EV_AN[e.analysis] || "bilinmiyor"}`
+    + ` · Kare tazeliği: ${EV_FR[e.host_freshness] || "bilinmiyor"} · Kameradan analize gecikme: bilinmiyor`;
+}
 function freshText(f, base) {
   if (!f || f.quality === "unavailable") return "Ölçüm yok";
-  if (f.quality === "not_observable") return "Ölçülemiyor (sıralı işleme kuyruğu; işlenen karenin yaşı bilinmiyor)";
+  if (f.quality === "not_observable")
+    return "Ölçülemiyor (sıralı işleme kuyruğu; işlenen karenin yaşı bilinmiyor)"
+      + (f.queue_backlog_min_sec ? `; kuyrukta en az ${f.queue_backlog_min_sec.toFixed(1)} sn birikme` : "");
   if (f.quality === "not_applicable") return "Kayıtlı video (canlı görüntü değil)";
   const parts = [];
   if (f.frame_age_sec != null)
     parts.push(`kare yaşı ${f.frame_age_sec.toFixed(2)} sn` + (f.frame_age_p95_sec != null ? ` (p95 ${f.frame_age_p95_sec.toFixed(2)})` : ""));
   if (f.drop_ratio != null) parts.push(`atlanan kare %${Math.round(f.drop_ratio * 100)} (son 10 sn)`);
   if (f.stale_drops) parts.push(`${f.stale_drops} eski kare atıldı`);
+  if (f.arrival_delay_sec != null) parts.push(`ağ/kamera kaynaklı ek gecikme ${f.arrival_delay_sec.toFixed(1)} sn`);
   let s = (parts.join(" · ") || "–") + ` · ${PQ_TR[f.quality] || "–"}`;
   if (f.measured_age_sec != null) s += ` (${fmtAgo(agoNow(f.measured_age_sec, base))})`;
   return s;
@@ -1554,6 +1568,7 @@ function healthCard(c) {
     ["Son başarılı görüntü işleme", whenText(c.last_frame_age_sec, base)],
     ["Analiz hızı", perfText(c.performance, base)],
     ["Kare tazeliği", freshText(c.frame_freshness, base)],
+    ["Ölçüm kapsamı", evidenceText(c.evidence)],
     ["Son yeniden başlatma", restart],
     left != null && ["Sonraki deneme", `${left} sn içinde`],
     c.breaker && c.breaker !== "closed" && ["Devre kesici", c.breaker === "open" ? "Açık (yeniden başlatma askıda)" : "Yarı açık (tek deneme)"],

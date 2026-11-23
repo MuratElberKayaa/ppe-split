@@ -485,6 +485,307 @@ def clockcheck() -> dict:
     return {"consistent": ok, "max_roundtrip_ms": round(worst * 1e3, 3)}
 
 
+# ---------------------------------------------------------------- FAZ 07-A.2: gerçek PTS'li H.264 kamera + ağ benzetimi
+TS_PROFILES = {
+    # fps 25; infer = çıkarım ms; net: delay (sabit gecikme sn), hold [a,b] (gönderim durur, sonra topluca),
+    # src: drop_every (kaynak kare atar -> PTS boşluğu), itsscale (kaynak saati hızı; 0.99 = %1 yavaş), corrupt_every
+    # (her N. TS parçasında 188 bayt sıfır), cut (sn).
+    "ts_normal": {"infer": 20, "net": {}, "src": {}},
+    "ts_netdelay": {"infer": 20, "net": {"delay": 1.5}, "src": {}},
+    "ts_netburst": {"infer": 20, "net": {"hold": [15, 17]}, "src": {}},
+    "ts_drop": {"infer": 20, "net": {}, "src": {"drop_every": 10}},
+    "ts_skew": {"infer": 20, "net": {}, "src": {"itsscale": 0.99}},
+    "ts_corrupt": {"infer": 20, "net": {"corrupt_every": 40}, "src": {}},
+    "ts_disconnect": {"infer": 20, "net": {"cut": 20}, "src": {}},
+    "ts_slow": {"infer": 60, "net": {}, "src": {}},
+}
+
+
+def _camera_ts_proc(conn, fps, net, src):
+    """Kamera: ham kare üretir (çekim anı piksellerde), ffmpeg ile H.264/MPEG-TS'e kodlar (PTS = ffmpeg'in duvar
+    saatine göre kare geliş anı; kaynak saat kayması -itsscale ile), çıktıyı TCP istemcilerine ağ benzetimiyle aktarır."""
+    import shutil as _sh
+    import subprocess as _sp
+    ff = _sh.which("ffmpeg")
+    t0 = time.perf_counter() + 1.0
+    cmd = [ff, "-hide_banner", "-loglevel", "error", "-use_wallclock_as_timestamps", "1"]
+    if src.get("itsscale"):
+        cmd += ["-itsscale", str(src["itsscale"])]
+    cmd += ["-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{W}x{H}", "-i", "pipe:0", "-c:v", "libx264", "-preset",
+            "ultrafast", "-tune", "zerolatency", "-crf", "18", "-g", "25", "-pix_fmt", "yuv420p", "-fps_mode",
+            "passthrough", "-flush_packets", "1", "-muxdelay", "0", "-f", "mpegts", "pipe:1"]
+    proc = _sp.Popen(cmd, stdin=_sp.PIPE, stdout=_sp.PIPE, stderr=_sp.DEVNULL)
+    lsock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    lsock.bind(("127.0.0.1", 0))
+    lsock.listen(4)
+    clients, lock, stop = [], threading.Lock(), threading.Event()
+    stats = {"generated": 0, "src_dropped": 0, "corrupted_chunks": 0}
+    rng = np.random.default_rng(5)
+    base = cv2.resize(rng.integers(60, 200, (45, 80, 3), dtype=np.uint8), (W, H))
+
+    def gen():
+        n = 0
+        de = int(src.get("drop_every") or 0)
+        while not stop.is_set():
+            due = t0 + n / fps
+            d = due - time.perf_counter()
+            if d > 0:
+                time.sleep(d)
+            n += 1
+            if de and n % de == 0:
+                stats["src_dropped"] += 1              # kaynak bu kareyi hiç göndermez (PTS boşluğu)
+                continue
+            img = base.copy()
+            x = (n * 7) % (W - 40)
+            img[200:260, x:x + 40] = (30, 30, 220)
+            stamp(img, int(time.perf_counter() * 1e6), n)
+            try:
+                proc.stdin.write(img.tobytes())
+                proc.stdin.flush()
+            except OSError:
+                return
+            stats["generated"] += 1
+
+    def pump():
+        ce, k = int(net.get("corrupt_every") or 0), 0
+        while not stop.is_set():
+            chunk = proc.stdout.read1(188 * 32) if hasattr(proc.stdout, "read1") else proc.stdout.read(188 * 32)
+            if not chunk:
+                return
+            k += 1
+            if ce and k % ce == 0 and len(chunk) >= 376:
+                b = bytearray(chunk)
+                b[188:376] = bytes(188)                # bir TS paketi sıfırlanır (ağ bozulması)
+                chunk = bytes(b)
+                stats["corrupted_chunks"] += 1
+            now = time.perf_counter()
+            with lock:
+                for c in clients:
+                    c["q"].append((now, chunk))
+
+    def accept():
+        while not stop.is_set():
+            try:
+                s, _ = lsock.accept()
+            except OSError:
+                return
+            c = {"s": s, "q": deque()}
+            with lock:
+                clients.append(c)
+            threading.Thread(target=serve, args=(c,), daemon=True).start()
+
+    def serve(c):
+        delay, hold = float(net.get("delay") or 0), net.get("hold")
+        try:
+            while not stop.is_set():
+                el = time.perf_counter() - t0
+                if net.get("cut") is not None and el >= net["cut"]:
+                    break
+                if hold and hold[0] <= el < hold[1]:
+                    time.sleep(0.005)
+                    continue
+                if not c["q"]:
+                    time.sleep(0.002)
+                    continue
+                ts, chunk = c["q"][0]
+                if time.perf_counter() < ts + delay:
+                    time.sleep(0.002)
+                    continue
+                c["q"].popleft()
+                c["s"].sendall(chunk)
+        except OSError:
+            pass
+        finally:
+            try:
+                c["s"].shutdown(socket.SHUT_RDWR)
+                c["s"].close()
+            except OSError:
+                pass
+            if net.get("cut") is not None:
+                try:
+                    lsock.close()
+                except OSError:
+                    pass
+
+    for f in (gen, pump, accept):
+        threading.Thread(target=f, daemon=True).start()
+    conn.send({"port": lsock.getsockname()[1], "t0": t0})
+    while True:
+        msg = conn.recv()
+        if msg == "stats":
+            conn.send(dict(stats))
+        elif msg == "stop":
+            stop.set()
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            conn.send("ok")
+            return
+
+
+def run_ts(profile, seconds, out_dir, capacity=2, max_age=1.0):
+    """fresh okuyucu + gerçek PTS. Kare başına: gerçek çekim yaşı (piksel damgası), host yaşı (okuyucu), PTS'e göre
+    göreli varış gecikmesi tahmini; ve gerçek taşıma gecikmesinin (çekim->host okuma) en iyi duruma göre artışı."""
+    prof = TS_PROFILES[profile]
+    avail = psutil.virtual_memory().available // MiB
+    if avail < RAM_BASE_MB:
+        return {"verdict": "BLOCKED", "reason": f"available_ram_{avail}MB<{RAM_BASE_MB}MB", "profile": profile}
+    parent, child = mp.Pipe()
+    cp = mp.get_context("spawn").Process(target=_camera_ts_proc, args=(child, 25.0, prof["net"], prof["src"]),
+                                         daemon=True)
+    cp.start()
+    hello = parent.recv()
+    while time.perf_counter() < hello["t0"]:
+        time.sleep(0.01)
+    me = psutil.Process()
+    cpu0 = sum(me.cpu_times()[:2])
+    t_start = time.perf_counter()
+    cap = cv2.VideoCapture(f"tcp://127.0.0.1:{hello['port']}")
+    rec = {"frames": [], "error": None}
+    reader = None
+    if not cap.isOpened():
+        rec["error"] = "open_failed"
+    else:
+        reader = framesource.LiveFrameReader(cap, stride=1, capacity=capacity, max_age_sec=max_age, camera_id="cam1",
+                                             source_kind="bench_ts", fps=25.0).start()
+        stop = threading.Event()
+        for pkt in reader.frames(stop):
+            el = time.perf_counter() - hello["t0"]
+            if time.perf_counter() - t_start > seconds:
+                break
+            time.sleep(prof["infer"] / 1e3)
+            done = time.perf_counter()
+            st = unstamp(pkt.image)
+            if st is None:
+                rec["frames"].append({"el": round(el, 3), "unstamped": True})
+                continue
+            cap_t = st[0] / 1e6
+            rec["frames"].append({"el": round(el, 3), "seq": st[1], "true_age": done - cap_t,
+                                  "host_age": done - pkt.read_mono, "true_transport": pkt.read_mono - cap_t,
+                                  "est_excess": pkt.arrival_excess, "pts": pkt.src_pts_ms})
+        reader.close(3.0)
+    cpu_s = sum(me.cpu_times()[:2]) - cpu0
+    parent.send("stats")
+    cs = parent.recv()
+    parent.send("stop")
+    parent.recv()
+    cp.join(5)
+    if cp.is_alive():
+        cp.kill()
+    fr = [f for f in rec["frames"] if not f.get("unstamped") and f["el"] >= 3.0]
+    tt = [f["true_transport"] for f in fr]
+    # gerçek taşıma gecikmesinin tabanı: 1. yüzdelik (tek bir aykırı düşük değer tüm 'gerçek ek gecikmeyi' şişirmesin)
+    base_tt = perfstats.quantile(sorted(tt), 1) if len(tt) >= 20 else (min(tt) if tt else 0.0)
+    errs = [abs(f["est_excess"] - (f["true_transport"] - base_tt)) for f in fr if f["est_excess"] is not None]
+    rs = reader.stats() if reader else {}
+    res = {"verdict": "PASS" if fr else "FAIL", "profile": profile, "seconds": seconds,
+           "params": {**prof, "capacity": capacity, "max_age_sec": max_age, "frame": [W, H, "h264_ts_crf18"]},
+           "camera": cs, "reader": rs, "error": rec["error"],
+           "processed": len(rec["frames"]), "unstamped": sum(1 for f in rec["frames"] if f.get("unstamped")),
+           "true_age_ms": perfstats.summarize([f["true_age"] * 1e3 for f in fr]),
+           "host_age_ms": perfstats.summarize([f["host_age"] * 1e3 for f in fr]),
+           "true_transport_ms": perfstats.summarize([f["true_transport"] * 1e3 for f in fr]),
+           "true_transport_excess_ms": perfstats.summarize([(x - base_tt) * 1e3 for x in tt]),
+           "est_excess_ms": perfstats.summarize([f["est_excess"] * 1e3 for f in fr if f["est_excess"] is not None]),
+           "est_error_ms": perfstats.summarize([e * 1e3 for e in errs]),
+           "frames_with_pts": sum(1 for f in fr if f["est_excess"] is not None), "frames_measured": len(fr),
+           "consumer_cpu_sec_per_min": round(cpu_s * 60 / max(1e-6, time.perf_counter() - t_start), 2),
+           "timeline": _bucket([(f["el"], f["true_age"] * 1e3) for f in fr])}
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "result.json").write_text(json.dumps(res, indent=1, default=str), encoding="utf-8")
+    return res
+
+
+# ---------------------------------------------------------------- FAZ 07-A.2: kod çözücü davranış yoklaması
+def _probe_capture(path) -> list:
+    """Dosyayı OpenCV/FFmpeg ile okur; her grab için (grab, retrieve, şekil, POS_MSEC, damga) kaydeder."""
+    cap = cv2.VideoCapture(str(path))
+    rows = []
+    for _ in range(400):
+        g = cap.grab()
+        if not g:
+            rows.append({"grab": False})
+            break
+        ok, img = cap.retrieve()
+        st = unstamp(img) if ok else None
+        rows.append({"grab": True, "retrieve": bool(ok), "shape": list(img.shape) if ok and img is not None else None,
+                     "pos_msec": round(cap.get(cv2.CAP_PROP_POS_MSEC), 3), "seq": st[1] if st else None})
+    cap.release()
+    return rows
+
+
+def decoder_probe(out_dir: Path) -> dict:
+    """Bozuk/eksik kare sınıflarının GERÇEK kod çözücüdeki karşılığı (OpenCV 4.10 + FFmpeg). Görüntü içeriği sentetik."""
+    import shutil as _sh
+    import subprocess as _sp
+    out_dir.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(3)
+    base = cv2.resize(rng.integers(60, 200, (45, 80, 3), dtype=np.uint8), (W, H))
+
+    def jpg(seq, size=(W, H)):
+        img = cv2.resize(base, size).copy()
+        stamp(img, 1_000_000 + seq, seq)
+        return cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes()
+    parts, plan = [], []
+    for seq in range(1, 41):
+        kind = {10: "garbage", 15: "truncated_third", 20: "zeroed_tail_2_3", 25: "resolution_1280x720",
+                26: "resolution_1280x720"}.get(seq, "repeat" if 30 <= seq <= 35 else "valid")
+        if kind == "garbage":
+            data = rng.integers(0, 255, 20000, dtype=np.uint8).tobytes()
+        elif kind == "truncated_third":
+            j = jpg(seq)
+            data = j[:len(j) // 3]
+        elif kind == "zeroed_tail_2_3":
+            j = jpg(seq)
+            data = j[:len(j) // 3] + bytes(len(j) - len(j) // 3)
+        elif kind.startswith("resolution"):
+            data = jpg(seq, (1280, 720))
+        elif kind == "repeat":
+            data = jpg(30)                               # aynı kare (seq 30) tekrar
+        else:
+            data = jpg(seq)
+        parts.append(data)
+        plan.append({"seq": seq, "kind": kind})
+    mj = out_dir / "probe.mjpeg"
+    mj.write_bytes(b"".join(parts))
+    res = {"mjpeg": {"plan": plan, "decoded": _probe_capture(mj)}}
+    ff = _sh.which("ffmpeg")
+    if ff:                                               # H.264 MPEG-TS: gerçek PTS + bayt bozulması
+        raw = b"".join(_raw_stamped(base, s) for s in range(1, 76))
+        ts = out_dir / "probe.ts"
+        p = _sp.run([ff, "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s",
+                     f"{W}x{H}", "-framerate", "25", "-i", "pipe:0", "-c:v", "libx264", "-preset", "ultrafast",
+                     "-crf", "18", "-g", "25", "-pix_fmt", "yuv420p", "-f", "mpegts", str(ts)], input=raw,
+                    capture_output=True)
+        if p.returncode == 0:
+            good = ts.read_bytes()
+            bad = bytearray(good)
+            a = len(bad) // 2
+            bad[a:a + 4096] = bytes(4096)                # orta bölgede 4 KB sıfır (ağ/disk bozulması)
+            tsb = out_dir / "probe_corrupt.ts"
+            tsb.write_bytes(bytes(bad))
+            res["h264_ts"] = {"clean": _probe_capture(ts), "corrupt_4kb_mid": _probe_capture(tsb)}
+        else:
+            res["h264_ts"] = {"error": p.stderr.decode(errors="replace")[-300:]}
+    else:
+        res["h264_ts"] = {"error": "ffmpeg_not_found"}
+    (out_dir / "decoder_probe.json").write_text(json.dumps(res, indent=1), encoding="utf-8")
+    return res
+
+
+def _raw_stamped(base, seq):
+    img = base.copy()
+    x = (seq * 7) % (W - 40)
+    img[200:260, x:x + 40] = (30, 30, 220)
+    stamp(img, 1_000_000 + seq, seq)
+    return img.tobytes()
+
+
 def _row(r):
     a = r["age_ms"]
     f = lambda v: "—" if v is None else f"{v:.0f}"   # noqa: E731
@@ -511,6 +812,10 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("clockcheck")
+    sub.add_parser("decoderprobe")
+    t = sub.add_parser("ts")
+    t.add_argument("--profiles", default=",".join(TS_PROFILES))
+    t.add_argument("--seconds", type=float, default=40)
     r = sub.add_parser("run")
     r.add_argument("--profile", required=True, choices=sorted(PROFILES))
     r.add_argument("--policies", default="ul_fifo,ul_latest,fresh")
@@ -527,6 +832,30 @@ def main(argv=None) -> int:
         print(json.dumps(clockcheck()))
         return 0
     stamp_ = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    if a.cmd == "ts":
+        allr = []
+        for prof in a.profiles.split(","):
+            r = run_ts(prof, a.seconds, OUT / f"{stamp_}_fresh_ts" / prof)
+            allr.append(r)
+            f = lambda d, k: "—" if not d or d.get(k) is None else f"{d[k]:.0f}"   # noqa: E731
+            print(f"{prof}: {r['verdict']} processed={r.get('processed')} true_age p50/p95/max="
+                  f"{f(r.get('true_age_ms'), 'p50')}/{f(r.get('true_age_ms'), 'p95')}/{f(r.get('true_age_ms'), 'max')} "
+                  f"host_age p95/max={f(r.get('host_age_ms'), 'p95')}/{f(r.get('host_age_ms'), 'max')} "
+                  f"transport_excess max={f(r.get('true_transport_excess_ms'), 'max')} "
+                  f"est_excess max={f(r.get('est_excess_ms'), 'max')} est_err p95/max="
+                  f"{f(r.get('est_error_ms'), 'p95')}/{f(r.get('est_error_ms'), 'max')} "
+                  f"pts={(r.get('reader') or {}).get('pts_quality')} gaps={(r.get('reader') or {}).get('pts_gap_frames')} "
+                  f"resets={(r.get('reader') or {}).get('pts_resets')} src_drop={(r.get('camera') or {}).get('src_dropped')} "
+                  f"stale={(r.get('reader') or {}).get('stale')} fmt={(r.get('reader') or {}).get('format_changes')} "
+                  f"cpu_s/min={r.get('consumer_cpu_sec_per_min')}",
+                  flush=True)
+            if r["verdict"] == "BLOCKED":
+                return EXIT["BLOCKED"]
+        return 0
+    if a.cmd == "decoderprobe":
+        res = decoder_probe(OUT / f"{stamp_}_decoderprobe")
+        print(json.dumps(res)[:200])
+        return 0
     if a.cmd == "run":
         res = run_profile(a.profile, a.policies.split(","), a.seconds, a.cam_buffer,
                           OUT / f"{stamp_}_fresh_{a.profile}_cb{a.cam_buffer}",

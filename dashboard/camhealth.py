@@ -548,8 +548,13 @@ def frame_freshness(ingest: dict | None, ing: dict | None) -> dict:
     not_applicable (dosya kaynağı) | unavailable (veri yok / görüntü işlenmiyor — 0 gösterilmez).
     last_analysis_age_sec: son işlenen karenin yaşı (dashboard saati + dedektör bildirimi). Kare yaşı kameranın çekim
     anına göre DEĞİLDİR (kamera/ağ tamponu dahil değil)."""
+    # FAZ 07-A.2: capture_latency her zaman 'unknown' — desteklenen hiçbir kaynak cihaz çekim zaman damgası vermez.
+    # arrival_*: geçerli kaynak PTS'i varsa ağ/kamera kaynaklı EK gecikme (son 30 sn'deki en hızlı teslime göre);
+    # sabit gecikmeyi göstermez. queue_backlog_min_sec: sıralı kuyrukta bekleyen kare -> birikmenin alt sınırı.
     out = {"quality": "unavailable", "policy": None, "frame_age_sec": None, "frame_age_p95_sec": None,
-           "drop_ratio": None, "stale_drops": None, "last_analysis_age_sec": None, "measured_age_sec": None}
+           "drop_ratio": None, "stale_drops": None, "last_analysis_age_sec": None, "measured_age_sec": None,
+           "capture_latency": "unknown", "arrival_delay_sec": None, "arrival_quality": "unavailable",
+           "queue_backlog_min_sec": None}
     if ing is None:
         return out
     h = ingest.get("health") if isinstance(ingest.get("health"), dict) else {}
@@ -558,7 +563,7 @@ def frame_freshness(ingest: dict | None, ing: dict | None) -> dict:
     if h.get("state") != "connected" and ing["freshness"] != "stale":
         return out
     if pol == "fifo":
-        out["quality"] = "not_observable"
+        out.update(quality="not_observable", queue_backlog_min_sec=_pnum(h.get("queue_backlog_min_sec")))
         return out
     if pol == "file":
         out["quality"] = "not_applicable"
@@ -570,6 +575,33 @@ def frame_freshness(ingest: dict | None, ing: dict | None) -> dict:
                frame_age_sec=_pnum(h.get("frame_age_sec")), frame_age_p95_sec=_pnum(h.get("frame_age_p95_sec")),
                drop_ratio=_pnum(h.get("drop_ratio")),
                stale_drops=sd if isinstance(sd, int) and not isinstance(sd, bool) and sd >= 0 else None)
+    if h.get("source_timestamp") == "pts" and _pnum(h.get("arrival_delay_sec")) is not None:
+        out.update(arrival_delay_sec=_pnum(h.get("arrival_delay_sec")), arrival_quality="source_pts_relative")
+    return out
+
+
+ANALYSIS_FLAGS = ("no_signal", "frozen", "stalled", "stale_frames", "lagging", "frames_dropped")
+
+
+def evidence(ingest: dict | None, ing: dict | None, perf: dict, ff: dict) -> dict:
+    """FAZ 07-A.2 kanıt ayrımı (genel durumdan bağımsız, yalnız bilgi): bağlantı / analiz / host kare tazeliği /
+    gerçek çekim->analiz gecikmesi. Ölçülemeyen alan 'unknown' kalır; hiçbiri başarı varsayılmaz."""
+    out = {"connection": "unknown", "analysis": "unknown", "host_freshness": ff.get("quality", "unavailable"),
+           "capture_latency": "unknown", "telemetry_age_sec": ing["age"] if ing else None}
+    if ing is None or ing["freshness"] == "stale":
+        return out
+    h = ingest.get("health") if isinstance(ingest.get("health"), dict) else {}
+    flags = [f for f in (h.get("flags") or []) if isinstance(f, str)]
+    if ing["state"] == "DISCONNECTED":
+        out["connection"] = "lost"
+    elif h.get("state") == "connected":
+        out["connection"] = "connected"
+    elif ing["state"] == "RESTARTING":
+        out["connection"] = "starting"
+    if perf.get("quality") == "measured":
+        out["analysis"] = "degraded" if any(f in flags for f in ANALYSIS_FLAGS) else "running"
+    elif perf.get("reason") == "not_processing":
+        out["analysis"] = "not_running"
     return out
 
 
@@ -622,6 +654,7 @@ def evaluate_camera(cid: str, view: dict, ingest: dict | None, now: float, inges
                    data_age_sec=view["age_sec"])
     out["performance"] = performance(ingest, ing)
     out["frame_freshness"] = frame_freshness(ingest, ing)
+    out["evidence"] = evidence(ingest, ing, out["performance"], out["frame_freshness"])
     out["technical"] = tech
     return out
 

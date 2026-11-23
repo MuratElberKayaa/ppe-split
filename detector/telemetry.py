@@ -182,7 +182,7 @@ class CameraTelemetry:
     STAGES = ("frame_ms", "wait_ms", "preprocess_ms", "inference_ms", "postprocess_ms", "bytetrack_ms", "match_ms",
               "monitor_ms", "render_ms", "submit_ms", "source_wait_ms", "decision_ms", "event_to_outbox_ms")
     ACC_KEYS = ("source_frames_read", "stride_skips", "frames_decoded", "decode_failures", "queue_overflow", "stale",
-                "dequeued")
+                "dequeued", "format_changes", "pts_valid", "pts_invalid", "pts_resets", "pts_gap_frames")
 
     def __init__(self, camera_id: str, *, device: str | None = None, window: int = LATENCY_WINDOW,
                  clock=time.monotonic, wall=time.time, sample_resources: bool = True, environ=None):
@@ -241,6 +241,11 @@ class CameraTelemetry:
         self.last_fresh_read = None
         self.last_valid_wall = None
         self.acc_samples = deque(maxlen=4096)           # (mono, çözülen, yük düşmesi, bayat) — pencere oranı için
+        # FAZ 07-A.2 kaynak zamanlaması: geçerli PTS varsa göreli varış gecikmesi (mutlak çekim gecikmesi DEĞİL)
+        self.arrival = deque(maxlen=window)
+        self.arrival_current = None
+        self.pts_quality = None
+        self.fmt = {"changes": 0, "last": None}
 
     # ------------------------------------------------ yaşam döngüsü
     def set_output(self, path) -> None:
@@ -310,6 +315,7 @@ class CameraTelemetry:
             for k in self.ACC_KEYS:
                 self.acc_total[k] += int(st.get(k) or 0)
             self.acc_bp_sec += float(st.get("backpressure_sec") or 0.0)
+            self.pts_quality = st.get("pts_quality") or self.pts_quality
 
     def _acc_now(self) -> dict:
         """Kilit altında: toplam + canlı run sayaçları."""
@@ -322,13 +328,23 @@ class CameraTelemetry:
             bp += float(st.get("backpressure_sec") or 0.0)
             active, depth = bool(st.get("backpressure_active")), st.get("queue_depth")
         out["backpressure_sec"], out["backpressure_active"], out["queue_depth_now"] = round(bp, 3), active, depth
+        out["pts_quality"] = (st.get("pts_quality") if self.reader is not None else None) or self.pts_quality
         return out
 
     def _acc_sample(self, now) -> None:
         a = self._acc_now()
         self.acc_samples.append((now, a["frames_decoded"], a["queue_overflow"] + a["stale"], a["stale"]))
 
-    def fresh_result(self, *, read_mono: float, deq_mono: float | None, done_mono: float) -> float:
+    def format_change(self, shape) -> None:
+        """FAZ 07-A.2 sıralı yol: karenin boyutu açılıştaki boyuttan farklı (yalnız sayılır; her yeni boyut bir kez)."""
+        with self.lock:
+            shape = tuple(shape) if shape is not None else None
+            if shape != self.fmt["last"]:
+                self.fmt["changes"] += 1
+                self.fmt["last"] = shape
+
+    def fresh_result(self, *, read_mono: float, deq_mono: float | None, done_mono: float,
+                     arrival_excess: float | None = None) -> float:
         """Taze kare işlendi (çıkarım + karar bitti). Üç zaman da OKUYUCUNUN saatindendir (framesource: perf_counter);
         telemetrinin kendi saatiyle karıştırılmaz. Döner: sonuç anındaki kare yaşı (sn)."""
         with self.lock:
@@ -347,6 +363,9 @@ class CameraTelemetry:
                     self.fresh_counts["discontinuities"] += 1
             self.last_fresh_read = read_mono
             self.last_valid_wall = self.wall() - age     # gözlem anı (host okuma) — duvar saati yalnız gösterim için
+            self.arrival_current = arrival_excess        # None = PTS yok/geçersiz (0 DEĞİL)
+            if arrival_excess is not None:
+                self.arrival.append(float(arrival_excess))
             self._acc_sample(self.clock())               # pencere oranı telemetri saatinde (ayrı seri)
         return age
 
@@ -594,7 +613,8 @@ class CameraTelemetry:
                     "basis": "processed_frames_in_window"},
             "frames": frames,
             "queue": {"mode": q["mode"], "capacity": q["capacity"],
-                      "depth": perfstats.summarize(q["depth"], (50, 95)), "depth_max": q["max"]},
+                      "depth": perfstats.summarize(q["depth"], (50, 95)), "depth_max": q["max"],
+                      "depth_last": q["depth"][-1] if q["depth"] else None},
             "latency_ms": timings,
             "lag_sec": {"current": round(lag[-1], 3) if lag else None, **perfstats.summarize(lag, (50, 95, 99)),
                         "basis": ("host_frame_age" if fresh_on else "file_timeline" if kind == "file"
@@ -616,7 +636,11 @@ class CameraTelemetry:
                     "queue_overflow_drops": acc["queue_overflow"], "stale_drops": acc["stale"],
                     "submitted_to_inference": acc["dequeued"], "processed_ok": processed,
                     "decode_failures": acc["decode_failures"],
-                    "upstream_drops": None, "upstream_drops_basis": "not_observable_ffmpeg_socket_camera",
+                    "format_changes": acc["format_changes"],
+                    # FAZ 07-A.2: geçerli PTS varsa PTS boşlukları yukarı akış kaybının ALT sınırıdır
+                    "upstream_drops": acc["pts_gap_frames"] if acc.get("pts_quality") == "source_pts" else None,
+                    "upstream_drops_basis": ("source_pts_gaps_lower_bound" if acc.get("pts_quality") == "source_pts"
+                                             else "not_observable_ffmpeg_socket_camera"),
                     "queue_depth_now": acc["queue_depth_now"], "backpressure_sec": acc["backpressure_sec"],
                     "backpressure_active": acc["backpressure_active"]}
         unobs = None if kind != "file" else 0
@@ -627,7 +651,7 @@ class CameraTelemetry:
                 "frames_retrieved": processed if kind == "file" else None,
                 "stride_skips": self.frames["skipped_stride"] if kind == "file" else None,
                 "queue_overflow_drops": unobs, "stale_drops": unobs, "submitted_to_inference": processed,
-                "processed_ok": processed, "decode_failures": None,
+                "processed_ok": processed, "decode_failures": None, "format_changes": self.fmt["changes"],
                 "upstream_drops": unobs, "upstream_drops_basis": "file_never_drops" if kind == "file"
                 else "not_observable_in_loader" if kind else None,
                 "queue_depth_now": None, "backpressure_sec": None, "backpressure_active": None}
@@ -641,9 +665,21 @@ class CameraTelemetry:
                "max_age_sec": f["max_age_sec"], "queue_capacity": f["capacity"], "gap_warn_sec": f["gap_warn_sec"],
                "age_at_result_sec": None, "age_at_dequeue_sec": None, "current_age_sec": None,
                "last_valid_analysis_at": None, "late_results": None, "discontinuities": None, "max_gap_sec": None,
-               "window": None}
+               "window": None,
+               # FAZ 07-A.2: hiçbir desteklenen kaynak cihaz çekim zaman damgası vermez -> mutlak gecikme bilinmez
+               "capture_latency": "unknown", "capture_latency_basis": "no_device_capture_timestamp",
+               "source_timing": {"pts_quality": None, "arrival_excess_sec": None, "current_arrival_excess_sec": None,
+                                 "pts_resets": None, "pts_gap_frames": None,
+                                 "note": "göreli varış gecikmesi: kaynak PTS'ine göre son 30 sn'deki en hızlı teslimden "
+                                         "fazlası; sabit ağ gecikmesi görünmez"}}
         if not fresh_on:
             return out
+        acc = self._acc_now()
+        out["source_timing"].update(pts_quality=acc.get("pts_quality") or "unavailable",
+                                    arrival_excess_sec=perfstats.summarize(self.arrival),
+                                    current_arrival_excess_sec=None if self.arrival_current is None
+                                    else round(self.arrival_current, 3),
+                                    pts_resets=acc["pts_resets"], pts_gap_frames=acc["pts_gap_frames"])
         ar = list(self.age_result)
         out.update(age_at_result_sec=perfstats.summarize(ar), age_at_dequeue_sec=perfstats.summarize(
             self.age_dequeue), current_age_sec=round(ar[-1], 3) if ar else None,
@@ -721,7 +757,9 @@ def health_flags(s: dict) -> list:
     if fr.get("effective") == "fresh" and s["state"] == "connected":
         win = fr.get("window") or {}
         cur, mx = fr.get("current_age_sec"), fr.get("max_age_sec")
-        if (win.get("stale_in_window") or 0) > 0 or (cur is not None and mx is not None and cur > mx):
+        arr = (fr.get("source_timing") or {}).get("current_arrival_excess_sec")
+        if ((win.get("stale_in_window") or 0) > 0 or (cur is not None and mx is not None and cur > mx)
+                or (arr is not None and mx is not None and cur is not None and cur + arr > mx)):
             flags.append("stale_frames")                   # eski kare atıldı / sonuç yaşı sınırı aştı
         if win.get("ratio") is not None and win["ratio"] >= DROP_WARN_RATIO:
             flags.append("frames_dropped")                 # analiz kapasitesi kaynak hızının altında
@@ -732,12 +770,23 @@ def _compact_fresh(perf: dict, kind) -> dict:
     fr = perf.get("freshness") or {}
     pol = "fresh" if fr.get("effective") == "fresh" else "file" if kind == "file" else "fifo" if kind else None
     if pol != "fresh":
+        # FAZ 07-A.2: sıralı canlı kuyrukta ölçülebilen tek şey kuyrukta bekleyen kare -> birikmenin ALT sınırı
+        backlog = None
+        q, fps = perf.get("queue") or {}, perf.get("fps") or {}
+        depth = q.get("depth_last") if q.get("mode") == "stream_buffer" else None
+        if pol == "fifo" and isinstance(depth, (int, float)) and fps.get("source_nominal"):
+            backlog = round(depth * (fps.get("vid_stride") or 1) / fps["source_nominal"], 3)
         return {"frame_policy": pol, "frame_age_sec": None, "frame_age_p95_sec": None, "drop_ratio": None,
-                "stale_drops": None}
+                "stale_drops": None, "arrival_delay_sec": None, "source_timestamp": None,
+                "queue_backlog_min_sec": backlog}
     ar = fr.get("age_at_result_sec") or {}
+    st = fr.get("source_timing") or {}
     return {"frame_policy": pol, "frame_age_sec": fr.get("current_age_sec"), "frame_age_p95_sec": ar.get("p95"),
             "drop_ratio": (fr.get("window") or {}).get("ratio"),
-            "stale_drops": (perf.get("accounting") or {}).get("stale_drops")}
+            "stale_drops": (perf.get("accounting") or {}).get("stale_drops"),
+            "arrival_delay_sec": st.get("current_arrival_excess_sec"),
+            "source_timestamp": "pts" if st.get("pts_quality") == "source_pts" else "none",
+            "queue_backlog_min_sec": None}
 
 
 def _signal(frame):

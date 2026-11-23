@@ -278,7 +278,7 @@ def run_once(model, cid, name, source, sender, loop_no, stop=None):
     reader = None
     try:
         if policy == "fresh":
-            reader = open_live_reader(src, cid, run_id, tel.instance_id, kind)
+            reader = open_live_reader(src, cid, run_id, tel.instance_id, kind, fps=fps)
             tel.attach_reader(reader)
             results = fresh_track(model, reader, stop)
         else:
@@ -289,6 +289,11 @@ def run_once(model, cid, name, source, sender, loop_no, stop=None):
                  tel)
         run_status, end_reason = classify_end(stop is not None and stop.is_set(), is_file, n_frames,
                                               progress["frames"] * VID_STRIDE, tel.run_disturbed())
+        if reader is not None and reader.end_reason == "format_changed":
+            # FAZ 07-A.2: dashboard end_reason sözlüğü sabittir (yeni değer 4xx ile raporu düşürür): run
+            # 'disconnected/source_lost' biter, neden telemetride (format_changes) ve logda görünür.
+            print(f"[{cid}] UYARI: kaynak çözünürlüğü/biçimi değişti; run sonlandırıldı, yeniden bağlanılacak.",
+                  flush=True)
     except KeyboardInterrupt:
         run_status, end_reason = "interrupted", "user_stop"
         raise
@@ -316,7 +321,7 @@ def run_once(model, cid, name, source, sender, loop_no, stop=None):
     return {"status": run_status, "end_reason": end_reason, "frames": progress["frames"]}
 
 
-def open_live_reader(src, cid, run_id, instance_id, kind, opener=None):
+def open_live_reader(src, cid, run_id, instance_id, kind, opener=None, fps=None):
     """FAZ 07-A.1 'fresh': kaynağı kendi okuyucu thread'imizle açar (Ultralytics LoadStreams kullanılmaz)."""
     cap = (opener or cv2.VideoCapture)(src)
     if not cap.isOpened():
@@ -327,7 +332,7 @@ def open_live_reader(src, cid, run_id, instance_id, kind, opener=None):
         raise ConnectionError("canlı kaynak açılamadı")
     return framesource.LiveFrameReader(cap, stride=VID_STRIDE, capacity=LIVE_CFG["capacity"],
                                        max_age_sec=LIVE_CFG["max_age_sec"], camera_id=cid, session_id=run_id,
-                                       instance_id=instance_id, source_kind=kind).start()
+                                       instance_id=instance_id, source_kind=kind, fps=fps).start()
 
 
 def fresh_track(model, reader, stop=None):
@@ -399,7 +404,9 @@ def _process(model, cid, results, fps, W, H, is_file, meta, monitor, tracker, se
         else:
             if t_base is None:                   # ilk kare t = stride/fps (sıralı yolla aynı başlangıç)
                 t_base = pkt.read_mono - VID_STRIDE / fps
-            t = pkt.read_mono - t_base
+            # FAZ 07-A.2: savunma — karar saati asla geri gitmez (dashboard raporda last < first'i 422 ile reddeder;
+            # perf_counter monotonic olduğu için normalde etkisizdir)
+            t = max(pkt.read_mono - t_base, progress["t"])
         progress["t"] = t
         progress["frames"] = idx
         frame = r.orig_img.copy()
@@ -454,6 +461,8 @@ def _process(model, cid, results, fps, W, H, is_file, meta, monitor, tracker, se
                    "analyzing": sum(s[0] == "ANALIZ" for s in vals),
                    "raw_helmets": len(helmets), "raw_vests": len(vests)}
 
+        if pkt is None and r.orig_img is not None and r.orig_img.shape[:2] != (H, W):
+            tel.format_change(r.orig_img.shape[:2])          # FAZ 07-A.2: yalnız sayılır (sıralı yol değişmedi)
         sp = getattr(r, "speed", None) or {}
         stage_ms = {"wait_ms": (got - loop_end) * 1e3, "preprocess_ms": sp.get("preprocess"),
                     "inference_ms": sp.get("inference"), "postprocess_ms": sp.get("postprocess"),
@@ -470,7 +479,8 @@ def _process(model, cid, results, fps, W, H, is_file, meta, monitor, tracker, se
             age = None
         else:                                    # FAZ 07-A.1: okuma -> karar bitti (aynı saat: okuyucunun)
             tel.queue_depth(pkt.depth_at_deq)
-            age = tel.fresh_result(read_mono=pkt.read_mono, deq_mono=pkt.deq_mono, done_mono=pc())
+            age = tel.fresh_result(read_mono=pkt.read_mono, deq_mono=pkt.deq_mono, done_mono=pc(),
+                                   arrival_excess=pkt.arrival_excess)
         tel.frame(t=t, frame=r.orig_img, persons=persons, statuses=statuses, stage_ms={}, events=events, lag_sec=age)
 
         s3 = pc()

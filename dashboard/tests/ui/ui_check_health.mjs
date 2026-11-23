@@ -153,9 +153,13 @@ await check("Kare tazeliği (07-A.1): ölçülen yaş + atlanan kare; sıralı k
   const t = await ev(`const card = id => document.querySelector('#hlList .hl-card[data-camera="' + id + '"]');
     return { ok: card("cam_ok").querySelector("dl").textContent, deg: card("cam_deg").querySelector("dl").textContent,
              disc: card("cam_disc").querySelector("dl").textContent };`);
-  assert(/Kare tazeliğikare yaşı 0\.18 sn \(p95 0\.24\) · atlanan kare %34 \(son 10 sn\) · 2 eski kare atıldı · Ölçüldü \(\d+ sn önce\)/.test(t.deg), t.deg);
-  assert(t.ok.includes("Kare tazeliğiÖlçülemiyor (sıralı işleme kuyruğu") && !/kare yaşı/.test(t.ok), t.ok);
+  assert(/Kare tazeliğikare yaşı 0\.18 sn \(p95 0\.24\) · atlanan kare %34 \(son 10 sn\) · 2 eski kare atıldı · ağ\/kamera kaynaklı ek gecikme 0\.4 sn · Ölçüldü \(\d+ sn önce\)/.test(t.deg), t.deg);
+  assert(t.ok.includes("Kare tazeliğiÖlçülemiyor (sıralı işleme kuyruğu; işlenen karenin yaşı bilinmiyor); kuyrukta en az 1.2 sn birikme") && !/kare yaşı/.test(t.ok), t.ok);
   assert(t.disc.includes("Kare tazeliğiÖlçüm yok"), t.disc);
+  /* FAZ 07-A.2: bağlantı / analiz / tazelik / çekim gecikmesi ayrı; gecikme her zaman 'bilinmiyor' */
+  assert(t.ok.includes("Ölçüm kapsamıBağlantı: var · Analiz: çalışıyor · Kare tazeliği: ölçülemiyor · Kameradan analize gecikme: bilinmiyor"), t.ok);
+  assert(t.deg.includes("Ölçüm kapsamıBağlantı: var · Analiz: sorunlu · Kare tazeliği: bu bilgisayarda ölçüldü · Kameradan analize gecikme: bilinmiyor"), t.deg);
+  assert(t.disc.includes("Ölçüm kapsamıBağlantı: yok · Analiz: çalışmıyor"), t.disc);
 });
 await check("Süreç gözetimi şeridi: güncel; admin teknik ayrıntıyı (oturum kimliği) görür", async () => {
   const s = await ev(`return { txt: document.getElementById("hlSup").textContent,

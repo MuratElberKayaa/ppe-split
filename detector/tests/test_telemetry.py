@@ -273,7 +273,9 @@ def test_frame_payload_carries_compact_health_once_per_second(_prod):
                       # FAZ 07-A performans satırı (dashboard observability.sanitize_health beyaz listesi)
                       "fps_window", "expected_fps", "lag_basis", "origin",
                       # FAZ 07-A.1 kare tazeliği (fifo canlıda ölçülemez -> None, 0 değil)
-                      "frame_policy", "frame_age_sec", "frame_age_p95_sec", "drop_ratio", "stale_drops"}
+                      "frame_policy", "frame_age_sec", "frame_age_p95_sec", "drop_ratio", "stale_drops",
+                      # FAZ 07-A.2 kaynak zamanlaması + sıralı kuyruk alt sınırı
+                      "arrival_delay_sec", "source_timestamp", "queue_backlog_min_sec"}
     assert h["lag_basis"] == "nominal_fps_assumed" and h["origin"] == "production"
     assert h["frame_policy"] == "fifo" and h["frame_age_sec"] is None and h["drop_ratio"] is None
     assert h["coverage"]["visible"] == 1 and h["state"] == "connected"

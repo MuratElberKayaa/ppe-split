@@ -75,13 +75,14 @@ class FramePacket:
     """Tek karenin taşıyıcısı. read/enq/deq aynı monotonic saatte (varsayılan perf_counter) saniyedir; read_wall
     yalnız gözlem anını (occurred_at) yazmak içindir — farklı saatler birbirinden çıkarılmaz."""
     __slots__ = ("seq", "image", "read_mono", "read_wall", "enq_mono", "deq_mono", "depth_at_deq", "camera_id",
-                 "session_id", "instance_id", "source_kind")
+                 "session_id", "instance_id", "source_kind", "src_pts_ms", "arrival_excess")
 
     def __init__(self, seq, image, read_mono, read_wall, *, camera_id=None, session_id=None, instance_id=None,
                  source_kind=None):
         self.seq, self.image = seq, image
         self.read_mono, self.read_wall = read_mono, read_wall
         self.enq_mono = self.deq_mono = self.depth_at_deq = None
+        self.src_pts_ms = self.arrival_excess = None     # FAZ 07-A.2: yalnız geçerli PTS varsa dolu
         self.camera_id, self.session_id, self.instance_id = camera_id, session_id, instance_id
         self.source_kind = source_kind
 
@@ -93,7 +94,9 @@ class FramePacket:
         return {"camera_id": self.camera_id, "session_id": self.session_id, "instance_id": self.instance_id,
                 "seq": self.seq, "source_kind": self.source_kind, "clock": CLOCK_PROVENANCE,
                 "read_mono": self.read_mono, "enq_mono": self.enq_mono, "deq_mono": self.deq_mono,
-                "depth_at_deq": self.depth_at_deq}
+                "depth_at_deq": self.depth_at_deq, "src_pts_ms": self.src_pts_ms,
+                "arrival_excess_sec": self.arrival_excess, "capture_time": None,
+                "capture_time_basis": "unknown_no_device_timestamp"}
 
 
 class FreshFrameQueue:
@@ -177,6 +180,74 @@ class FreshFrameQueue:
     END = _END
 
 
+CAP_PROP_POS_MSEC = 0                        # cv2.CAP_PROP_POS_MSEC (cv2'yi içe aktarmadan)
+PTS_MAX_MS = 1e10                            # ~115 gün; ötesi/negatif/NaN = geçersiz (MJPEG'de OpenCV ~-7.7e15 verir)
+PTS_RESET_SLACK_SEC = 2.0                    # PTS, host süresinden bu kadar fazla ilerlerse veya geri giderse: sıfırla
+PTS_VALID_STREAK = 10                        # 'source_pts' niteliği için ardışık geçerli PTS sayısı
+
+
+class SourceClock:
+    """FAZ 07-A.2 kaynak medya zaman damgası (PTS, OpenCV CAP_PROP_POS_MSEC) doğrulaması ve GÖRELİ varış gecikmesi.
+
+    PTS kameranın duvar saati DEĞİLDİR: akış başına göreli medya zamanıdır (RTSP'de RTP zaman damgasından türetilir).
+    Bu yüzden mutlak çekim->analiz gecikmesi hesaplanamaz (her zaman UNKNOWN). Ölçülebilen tek şey, karelerin
+    kaynağın kendi zaman çizelgesine göre host'a ne kadar GEÇ ulaştığının değişimidir:
+        d = host_okuma - pts ;  arrival_excess = d - min(d, son window_sec)
+    = son pencerede gözlenen en hızlı teslime göre ek gecikme (ağ takılması / kamera tamponu boşalması). Sabit bir ağ
+    gecikmesi bu ölçüde GÖRÜNMEZ (alt sınırdır). Kaynak saat kayması pencere başına kayma x pencere kadar hata verir
+    (100 ppm x 30 sn = 3 ms; %1 x 30 sn = 0.3 sn). PTS geçersiz/geri gider/host'tan hızlı sıçrarsa baz sıfırlanır.
+    Geçerli ardışık PTS akışında PTS boşluğu yukarı akışta kaybolan kare sayısını verir (aksi hâlde gözlenemez)."""
+
+    def __init__(self, fps: float | None, window_sec: float = 30.0):
+        self.period = 1.0 / fps if fps and fps > 0 else None
+        self.window = float(window_sec)
+        self._w: deque = deque()
+        self._last = None                        # (host, pts_s)
+        self.streak = 0
+        self.counters = {"pts_valid": 0, "pts_invalid": 0, "pts_resets": 0, "pts_gap_frames": 0}
+
+    @staticmethod
+    def _valid(pts_ms) -> bool:
+        return (isinstance(pts_ms, (int, float)) and not isinstance(pts_ms, bool) and pts_ms == pts_ms
+                and 0.0 <= pts_ms < PTS_MAX_MS)
+
+    def observe(self, host: float, pts_ms) -> float | None:
+        """Döner: arrival_excess (sn, >= 0) veya None (PTS yok/geçersiz)."""
+        if not self._valid(pts_ms):
+            self.counters["pts_invalid"] += 1
+            self.streak = 0
+            self._last = None
+            self._w.clear()                      # süreklilik bilinmiyor: eski baz kullanılmaz
+            return None
+        pts = pts_ms / 1000.0
+        if self._last is not None:
+            dh, dp = host - self._last[0], pts - self._last[1]
+            if dp <= 0 or dp > dh + PTS_RESET_SLACK_SEC:     # geri gitti / tekrar / ileri sıçradı: güvenilmez
+                self.counters["pts_resets"] += 1
+                self._w.clear()
+                self.streak = 0
+            elif self.period:
+                miss = int(round(dp / self.period)) - 1
+                if miss > 0:
+                    self.counters["pts_gap_frames"] += miss
+        self._last = (host, pts)
+        self.counters["pts_valid"] += 1
+        self.streak += 1
+        d = host - pts
+        while self._w and host - self._w[0][0] > self.window:
+            self._w.popleft()
+        while self._w and self._w[-1][1] >= d:   # monoton deque: pencere minimumu O(1)
+            self._w.pop()
+        self._w.append((host, d))
+        return max(0.0, d - self._w[0][1])
+
+    @property
+    def quality(self) -> str:
+        if self.counters["pts_valid"] == 0:
+            return "unavailable"
+        return "source_pts" if self.streak >= PTS_VALID_STREAK else "unreliable"
+
+
 class LiveFrameReader:
     """Canlı kaynağı ayrı thread'de bekletmeden okur ve FreshFrameQueue'ya koyar. `cap` OpenCV VideoCapture benzeri
     (grab/retrieve/release) bir nesnedir; testlerde sahte nesne verilir. Okuma hatası (grab False) = akış bitti
@@ -184,7 +255,8 @@ class LiveFrameReader:
 
     def __init__(self, cap, *, stride: int = 1, capacity: int = 2, max_age_sec: float = 1.0, camera_id=None,
                  session_id=None, instance_id=None, source_kind=None, clock=time.perf_counter, wall=time.time,
-                 max_decode_failures: int = 25, name=None):
+                 max_decode_failures: int = 25, name=None, fps: float | None = None,
+                 source_window_sec: float = 30.0):
         self.cap = cap
         self.stride = max(1, int(stride))
         self.queue = FreshFrameQueue(capacity, max_age_sec, clock=clock)
@@ -192,7 +264,10 @@ class LiveFrameReader:
         self.ids = {"camera_id": camera_id, "session_id": session_id, "instance_id": instance_id,
                     "source_kind": source_kind}
         self.max_decode_failures = max(1, int(max_decode_failures))
-        self.counters = {"source_frames_read": 0, "stride_skips": 0, "frames_decoded": 0, "decode_failures": 0}
+        self.counters = {"source_frames_read": 0, "stride_skips": 0, "frames_decoded": 0, "decode_failures": 0,
+                         "format_changes": 0}
+        self.source = SourceClock(fps, source_window_sec)   # FAZ 07-A.2: PTS doğrulama + göreli varış gecikmesi
+        self.shape = None
         self.started_mono = clock()
         self.end_reason = None
         self._running = True
@@ -212,8 +287,13 @@ class LiveFrameReader:
                     break
                 now, wall = self.clock(), self.wall()
                 seq += 1
+                try:
+                    pts_ms = self.cap.get(CAP_PROP_POS_MSEC)
+                except Exception:                        # noqa: BLE001 — sahte/eksik kaynak: PTS yok
+                    pts_ms = None
                 with self._lock:
                     self.counters["source_frames_read"] += 1
+                    excess = self.source.observe(now, pts_ms)
                 if seq % self.stride:
                     with self._lock:
                         self.counters["stride_skips"] += 1
@@ -228,9 +308,19 @@ class LiveFrameReader:
                         break
                     continue
                 fails = 0
+                shape = getattr(img, "shape", None)
+                if self.shape is None:
+                    self.shape = shape
+                elif shape != self.shape:                # çözünürlük/format değişti: karar W/H'si geçersiz
+                    with self._lock:
+                        self.counters["format_changes"] += 1
+                    self.end_reason = "format_changed"   # run biter; yeniden bağlanmada boyut yeniden okunur
+                    break
                 with self._lock:
                     self.counters["frames_decoded"] += 1
-                self.queue.put(FramePacket(seq, img, now, wall, **self.ids))
+                p = FramePacket(seq, img, now, wall, **self.ids)
+                p.src_pts_ms, p.arrival_excess = (pts_ms if excess is not None else None), excess
+                self.queue.put(p)
             else:
                 self.end_reason = self.end_reason or "stopped"
         except Exception:                                # noqa: BLE001 — okuyucu hatası akış sonu sayılır
@@ -263,6 +353,7 @@ class LiveFrameReader:
         """Bu okuyucunun (tek run) sayaçları. Kopya döner; çağıran toplamları kendisi tutar."""
         with self._lock:
             c = dict(self.counters)
+            c.update(self.source.counters, pts_quality=self.source.quality)
         q = self.queue
         with q._cond:
             c.update(queue_overflow=q.counters["queue_overflow"], stale=q.counters["stale"],
