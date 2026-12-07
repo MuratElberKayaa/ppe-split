@@ -643,6 +643,46 @@ def model_checks(res: dict, a) -> list:
     return checks
 
 
+def _tree_roles(sup: int) -> dict:
+    """Yalnız BU koşunun supervisor ağacındaki süreçler (sahiplik: sup'un torunu olmak). Rol -> pid listesi."""
+    out = {}
+    try:
+        kids = psutil.Process(sup).children(recursive=True)
+    except psutil.Error:
+        return out
+    for c in kids:
+        try:
+            out.setdefault(perfmon.classify(c.cmdline()), []).append(c.pid)
+        except psutil.Error:
+            pass
+    return out
+
+
+def restart_eval(rs: dict, base_gpu, tol_mb: float = 50.0) -> list:
+    """Kamera işçisi yeniden başlatma kanıtları. GPU yalnız cihaz geneli NVIDIA ölçümü + süreç çıkışı birlikte
+    değerlendirilir (Python referansı / empty_cache kanıt sayılmaz)."""
+    tl = rs.get("gpu_timeline") or []
+    k = rs.get("killed_at_sec")
+    pre = rs.get("gpu_before_kill_mb")
+    after_kill = [m for t, m in tl if k is not None and k < t <= k + 10 and m is not None]
+    late = [m for t, m in tl if k is not None and t >= k + 45 and m is not None]
+    released_to = min(after_kill) if after_kill else None
+    steady_after = max(late) if late else None
+    return [
+        {"check": "worker_killed_owned", "pid": rs.get("killed_pid"), "ok": rs.get("killed_pid") is not None},
+        {"check": "killed_process_exited", "ok": bool(rs.get("killed_exited"))},
+        {"check": "worker_restarted_within_30s", "value_sec": rs.get("restart_sec"), "max": 30,
+         "ok": rs.get("restart_sec") is not None and rs["restart_sec"] <= 30},
+        {"check": "detector_main_not_restarted", "before": rs.get("main_before"), "after": rs.get("main_after"),
+         "ok": bool(rs.get("main_before")) and rs.get("main_before") == rs.get("main_after")},
+        {"check": "gpu_released_after_kill", "pre_kill_mb": pre, "min_10s_after_kill_mb": released_to,
+         "run_base_mb": base_gpu,
+         "ok": None not in (released_to, base_gpu) and released_to <= base_gpu + tol_mb},
+        {"check": "gpu_no_growth_after_restart", "pre_kill_mb": pre, "max_after_45s_mb": steady_after,
+         "tolerance_mb": tol_mb, "ok": None not in (pre, steady_after) and steady_after <= pre + tol_mb},
+    ]
+
+
 def _leftovers(pids: set) -> int:
     n = 0
     for pid in pids:
@@ -697,8 +737,39 @@ def run_model(a, out: Path) -> dict:
                                                     extra={"settings": settings, "label": res["label"]}))
     col.start()
     seen, stop_reason = {sup}, "duration"
+    scenario = getattr(a, "scenario", "steady")
+    kill_at = getattr(a, "kill_at", None) or a.seconds / 2
+    rs = {"scenario": scenario, "gpu_timeline": []} if scenario == "worker_restart" else None
+    probe = getattr(a, "gpu_probe", None) or _gpu_used_mb
+    last_gpu = -1.0
     try:
         while time.monotonic() - t_start < a.seconds:
+            el = time.monotonic() - t_start
+            if rs is not None:
+                if el - last_gpu >= 1.0:
+                    last_gpu = el
+                    rs["gpu_timeline"].append((round(el, 1), probe()))
+                if "killed_at_sec" not in rs and el >= kill_at:
+                    roles = _tree_roles(sup)
+                    workers, mains = roles.get("camera_worker", []), roles.get("detector_main", [])
+                    rs.update(killed_at_sec=round(el, 1), main_before=sorted(mains),
+                              gpu_before_kill_mb=rs["gpu_timeline"][-1][1] if rs["gpu_timeline"] else None,
+                              killed_pid=None)
+                    if workers:
+                        victim = psutil.Process(workers[0])
+                        if sup in [x.pid for x in victim.parents()]:      # sahiplik: yalnız bu koşunun ağacı
+                            victim.kill()
+                            rs["killed_pid"] = victim.pid
+                            try:
+                                victim.wait(10)
+                                rs["killed_exited"] = True
+                            except psutil.TimeoutExpired:
+                                rs["killed_exited"] = False
+                elif rs.get("killed_pid") and rs.get("restart_sec") is None:
+                    new = [w for w in _tree_roles(sup).get("camera_worker", []) if w != rs["killed_pid"]]
+                    if new:
+                        rs["restart_sec"] = round(el - rs["killed_at_sec"], 1)
+                        rs["new_pid"] = new[0]
             if guard.tripped.is_set():
                 stop_reason = "ram_floor"
                 break
@@ -713,6 +784,8 @@ def run_model(a, out: Path) -> dict:
             except psutil.Error:
                 pass
             time.sleep(0.5)
+        if rs is not None:
+            rs["main_after"] = sorted(_tree_roles(sup).get("detector_main", []))
     except KeyboardInterrupt:
         stop_reason = "user_interrupt"
     finally:
@@ -744,6 +817,9 @@ def run_model(a, out: Path) -> dict:
                          "note": "teslim edilen satırlar saklama süresi sonunda silinir; eksik = outbox'ta kalan olay "
                                  "kimliklerinden sahte ingest'e ulaşmayanlar"})
     res["checks"] = model_checks(res, a)
+    if rs is not None:
+        res["restart"] = rs
+        res["checks"] += restart_eval(rs, gpu_before)
     if stop_reason in ("ram_floor", "gpu_limit"):
         res["verdict"] = "ABORTED"
     elif stop_reason != "duration":
@@ -808,6 +884,8 @@ def main(argv=None) -> int:
     m.add_argument("--interval", type=float, default=2.0)
     m.add_argument("--gpu-limit-mb", type=int, default=GPU_LIMIT_MB)
     m.add_argument("--execute", action="store_true", help="gerçek modeli çalıştır (kullanıcı onayı)")
+    m.add_argument("--scenario", choices=("steady", "worker_restart"), default="steady")
+    m.add_argument("--kill-at", type=float, default=None, help="worker_restart: işçinin öldürüleceği sn (varsayılan yarı)")
     sub.add_parser("rtsp")
     a = ap.parse_args(argv)
     if a.cmd == "preflight":
@@ -815,7 +893,7 @@ def main(argv=None) -> int:
         print(json.dumps(r, ensure_ascii=False, indent=1))
         return EXIT[r["decision"]]
     tag = {"fake": f"perfA_{getattr(a, 'scenario', '')}_{getattr(a, 'cams', '')}cam_{getattr(a, 'policy', '')}", "decode": "perfB1_decode",
-           "model": f"perfB2_model_{getattr(a, 'cams', '')}cam", "rtsp": "perfC_rtsp"}[a.cmd]
+           "model": f"perfB2_model_{getattr(a, 'scenario', '')}_{getattr(a, 'cams', '')}cam", "rtsp": "perfC_rtsp"}[a.cmd]
     out = OUT / f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}_{tag}"
     out.mkdir(parents=True, exist_ok=True)
     fn = {"fake": run_fake, "decode": run_decode, "model": run_model, "rtsp": run_rtsp}[a.cmd]

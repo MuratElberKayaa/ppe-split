@@ -1,6 +1,6 @@
 # FAZ 07-B — Gerçek CUDA ve kamera kapasitesi doğrulaması
 
-Durum: **07-B.1 tek kamera OFFLINE CUDA = PASS** (2026-12-07, bkz. §6c). İlk ön kontrol (2026-11-23) RAM nedeniyle BLOCKED idi. 07-B.2–07-B.3 ve FIFO/fresh karşılaştırması **NOT_RUN**: kullanıcı onayı
+Durum: **07-B.1 tek kamera OFFLINE CUDA = PASS** (§6c), **07-B.2 işçi GPU kurtarma = PASS** (§6d), 2026-12-07. İlk ön kontrol (2026-11-23) RAM nedeniyle BLOCKED idi. 07-B.3 ve FIFO/fresh karşılaştırması **NOT_RUN**: kullanıcı onayı
 ve kaynak koşulu bekleniyor. Bu belgede hiçbir gerçek model sonucu yoktur; sahte yük ile tamamlanmış gösterilmemiştir.
 
 Tarih: 2026-11-23 · Worktree `C:\Users\PC\Desktop\ppe-split-integration` · Dal `integration/faz-01` · HEAD `22fb4aa`
@@ -178,6 +178,32 @@ Notlar ve sınırlar:
 - Toplayıcı CPU p95 %9.3, plan önerisi %5'in üstünde (2 sn aralık, GPU sorgusu dahil); ölçümü bozmadı ama raporlanır.
 - GPU belleği cihaz genelidir (WDDM); başka uygulamaların (Steam, tarayıcı vb.) payı tabanda (752 MiB) vardır.
 
+## 6d. 07-B.2 — Supervisor ile gerçek CUDA işçi kurtarma (2026-12-07, gerçek model)
+
+Araç: `perfbench.py model --scenario worker_restart` eklendi (bu koşunun supervisor ağacında olduğu `parents()` ile
+doğrulanan kamera işçisi `kill` ile sonlandırılır; GPU cihaz belleği 1 sn aralıkla izlenir). Testler: değerlendirme
+birim testi (bırakma/büyüme/tüm dedektörün yeniden başlaması/ölçülemeyen değer) + gerçek supervisor ve sahte dedektörle
+uçtan uca. Komut: `model --cams 1 --seconds 330 --scenario worker_restart --kill-at 120 --execute` (ön kontrol PASS,
+4065 MB). Çıktı `tools/reliability/output/20261207T180838Z_perfB2_model_worker_restart_1cam/`. **Karar: PASS.**
+
+| Ölçüm | Değer | Kabul |
+|---|---|---|
+| Öldürülen işçi | PID 31356 (sahiplik doğrulandı), süreç çıkışı doğrulandı | ✓ |
+| Yeni işçi süreci görünme süresi | **12.3 sn** (PID 2884) | ≤ 30 sn ✓ |
+| Dedektör ana süreci | öncesi = sonrası (27172, 35988) — yalnız kamera işçisi yeniden başladı | ✓ |
+| GPU cihaz belleği | çalışma tabanı 774 → işçi çalışırken 998 MiB → öldürmeden ~2 sn sonra **776 MiB** (≤ taban + 50) | serbest bırakıldı ✓ |
+| Model yeniden yükleme | cihaz belleği öldürmeden ~27 sn sonra artmaya başladı (871 → 929 → 951 → ~994 MiB) | — |
+| Yeniden başlatma sonrası | en yüksek 993.6 MiB (öldürme öncesi 998.3) | büyüme yok ✓ (±50) |
+| Süreç örnekleri | 2 ayrı seri (`instances`=2), sayaçlar birleşmedi; FPS p50 12.60 / 12.60; inference p95 34.0 / 35.0 ms; işçi RSS max 1461 / 1463 MB | ✓ |
+| Normal kapanış | durdurmadan 10 sn ve 30 sn sonra GPU 776 / 775 MiB; artık süreç 0; kapanışta yeniden başlatma yok | ✓ |
+| Outbox | 19 rapor teslim, bekleyen/ölü/karantina 0 | ✓ |
+| Sistem RAM en düşük | 2578 MB | > 1024 ✓ |
+
+Sınırlar: GPU bırakma kanıtı süreç çıkışı + NVIDIA cihaz geneli ölçüm birlikte (Python referansı / `empty_cache`
+kullanılmadı). Yeniden başlatma sonrası **ilk işlenen karenin** zamanı ayrı ölçülmedi (yeni süreç 12.3 sn, model
+yüklemesi ~27 sn'de başlıyor; ilk kare ≈ 30–40 sn, tahmin). Bu koşuda olay üretilmedi → olay replay/tekrar NOT_TESTED.
+Dedektör ana sürecinin ve supervisor'ın çökmesi (plan S5) bu koşuda yok → NOT_RUN.
+
 ## 7. Sonuç tablosu
 
 | Bölüm | Durum |
@@ -185,7 +211,8 @@ Notlar ve sınırlar:
 | 07-B.0 preflight | **BLOCKED** (RAM 1.83 GB < 2.62 GB) — CUDA uyumluluğu PASS |
 | Gerçek koşu aracı (`perfbench model --execute`) | HAZIR — sahte yükle doğrulandı, modelle çalıştırılmadı |
 | 07-B.1 tek kamera CUDA (OFFLINE) | **PASS** — FPS 12.56, inference p95 33.5 ms, frame p95 50.8 ms, VRAM +255 MiB, artık süreç 0 (araç kontrol hatası düzeltildi, aynı veri yeniden puanlandı) |
-| 07-B.2 supervisor GPU recovery | NOT_RUN |
+| 07-B.2 supervisor GPU recovery (işçi) | **PASS** — yeni işçi 12.3 sn, ana süreç değişmedi, VRAM 998 → 776 MiB bırakıldı, yeniden yüklemede büyüme yok, artık süreç 0 |
+| 07-B.2 ana süreç / supervisor çökmesi (S5) | NOT_RUN |
 | 07-B.3 1/2/4 kamera ölçekleme | NOT_RUN |
 | FIFO/fresh gerçek RTSP | BLOCKED (RTSP kamera erişimi yok) |
 | Detection safety (E-01–E-04) | NOT_RUN |

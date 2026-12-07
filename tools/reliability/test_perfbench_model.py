@@ -143,3 +143,45 @@ def test_execute_path_end_to_end_with_fake_detector(monkeypatch, tmp_path):
     by = {c["check"]: c for c in r["checks"]}
     for k in ("cam1_fps_p50", "cam1_lag_p95_sec", "cam1_inference_ms_p95", "cam1_frame_ms_p95"):
         assert by[k]["value"] is not None, k                           # ölçüm gerçekten okunuyor (alan yolu doğru)
+
+
+# ---------------------------------------------------------------- 07-B.2 işçi yeniden başlatma
+def test_restart_eval_uses_device_memory_after_process_exit():
+    rs = {"killed_pid": 10, "killed_exited": True, "killed_at_sec": 100.0, "restart_sec": 8.0,
+          "main_before": [5], "main_after": [5], "gpu_before_kill_mb": 1000,
+          "gpu_timeline": [(99, 1000), (103, 760), (110, 990), (150, 1010), (160, 1005)]}
+    by = {c["check"]: c for c in perfbench.restart_eval(rs, base_gpu=750)}
+    assert all(c["ok"] for c in by.values()), by
+    leak = dict(rs, gpu_timeline=[(99, 1000), (103, 990), (150, 1300)])            # bellek dönmedi + büyüdü
+    by = {c["check"]: c for c in perfbench.restart_eval(leak, base_gpu=750)}
+    assert not by["gpu_released_after_kill"]["ok"] and not by["gpu_no_growth_after_restart"]["ok"]
+    whole = dict(rs, main_after=[6], restart_sec=None)                                 # tüm dedektör yeniden başladı
+    by = {c["check"]: c for c in perfbench.restart_eval(whole, base_gpu=750)}
+    assert not by["detector_main_not_restarted"]["ok"] and not by["worker_restarted_within_30s"]["ok"]
+    unmeasured = dict(rs, gpu_timeline=[(99, None), (103, None)])                      # ölçülemeyen = geçmez
+    by = {c["check"]: c for c in perfbench.restart_eval(unmeasured, base_gpu=None)}
+    assert not by["gpu_released_after_kill"]["ok"]
+
+
+def test_worker_restart_end_to_end_kills_only_own_worker(monkeypatch, tmp_path):
+    monkeypatch.setattr(perfbench, "preflight", _pass_preflight)
+    state = tmp_path / "state"
+    state.mkdir()
+    plan = perfbench.fake_plan(["cam1"], 22, fps=25.0, stride=2, infer_ms=10.0, jitter_ms=1.0, events_every=10,
+                               scenario="steady")
+    a = _args(execute=True, seconds=22, scenario="worker_restart", kill_at=6,
+              entry=perfbench.DET / "tests" / "fake_detector.py", supervisor_min_mb=0, gpu_probe=lambda: 123,
+              after_scale=0.0,
+              extra_env={"FAKE_PLAN": json.dumps([plan]), "FAKE_STATE_DIR": str(state), "FAKE_MAX_LIFETIME": "120",
+                         "CAMERA_RECOVERY_MIN_AVAILABLE_MB": "0", "CAMERA_RECOVERY_BACKOFF_BASE_SEC": "0.5",
+                         "CAMERA_RECOVERY_BACKOFF_MAX_SEC": "1", "CAMERA_RECOVERY_BACKOFF_JITTER": "0"})
+    out = tmp_path / "out"
+    out.mkdir()
+    r = perfbench.run_model(a, out)
+    by = {c["check"]: c for c in r["checks"]}
+    for k in ("worker_killed_owned", "killed_process_exited", "worker_restarted_within_30s",
+              "detector_main_not_restarted"):
+        assert by[k]["ok"], (k, r["restart"])
+    assert r["restart"]["new_pid"] != r["restart"]["killed_pid"]
+    assert r["leftover_processes"] == 0 and r["stop_reason"] == "duration"
+    assert (r["summary"]["cameras"]["cam1"]["instances"] or 0) >= 2                     # ayrı süreç örneği serisi
