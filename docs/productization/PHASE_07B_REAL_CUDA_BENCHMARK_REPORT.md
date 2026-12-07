@@ -1,7 +1,7 @@
 # FAZ 07-B — Gerçek CUDA ve kamera kapasitesi doğrulaması
 
-Durum: **07-B.1 tek kamera OFFLINE CUDA = PASS** (§6c), **07-B.2 işçi GPU kurtarma = PASS** (§6d), **S5 ana süreç + supervisor çökmesi = PASS** (§6e), 2026-12-07. İlk ön kontrol (2026-11-23) RAM nedeniyle BLOCKED idi. 07-B.3 ve FIFO/fresh karşılaştırması **NOT_RUN**: kullanıcı onayı
-ve kaynak koşulu bekleniyor. Bu belgede hiçbir gerçek model sonucu yoktur; sahte yük ile tamamlanmış gösterilmemiştir.
+Durum: **07-B.1 tek kamera OFFLINE CUDA = PASS** (§6c), **07-B.2 işçi GPU kurtarma = PASS** (§6d), **S5 ana süreç + supervisor çökmesi = PASS** (§6e), 2026-12-07; **S2 iki kamera = PASS** (§6f), 2026-12-08. İlk ön kontrol (2026-11-23) RAM nedeniyle BLOCKED idi. S3 (dört kamera) ve FIFO/fresh karşılaştırması **NOT_RUN**: kullanıcı onayı
+ve kaynak koşulu bekleniyor. §6c–§6e gerçek model (best.pt, RTX 3050) sonuçlarıdır; hiçbir senaryo sahte yük ile tamamlanmış gösterilmemiştir.
 
 Tarih: 2026-11-23 · Worktree `C:\Users\PC\Desktop\ppe-split-integration` · Dal `integration/faz-01` · HEAD `22fb4aa`
 (çalışma ağacı temiz; `benim/integration/faz-01`'den 12 commit ileride, push yok). Ana worktree WIP (8 dashboard
@@ -241,16 +241,53 @@ Süreç notu (dürüstlük): bu senaryoların testleri yazılırken bir düzenle
 kalmadı. Önlem: test dosyasına, `--entry` olmadan `supervisor.py run` başlatan her testi düşüren otomatik koruma
 eklendi.
 
+## 6f. S2 — İki kamera OFFLINE CUDA (2026-12-08, gerçek model)
+
+Kullanıcı Docker Desktop/WSL2 ve Steam'i kapatıp "başlat" dedi. Komut `perfbench.py model --cams 2 --seconds 630
+--execute`, yorumlayıcı dedektör venv'i (`ppe-split-main\detector\.venv`, torch 2.14.1+cu126). Ön kontrol PASS
+(kullanılabilir 6667 MB ≥ 4224). Kaynaklar V1 (cam1, 25 fps) + V2 (cam2, 23.98 fps), dosya, gerçek zaman hızı; IMGSZ 640,
+stride 2. Çıktı `tools/reliability/output/20261207T215547Z_perfB2_model_steady_2cam/` (Git dışı).
+
+**Karar: PASS (yeniden puanlama ile).** `result.json` FAIL yazdı: tek başarısız kontrol `cam2_fps_p50` (11.974 <
+12.25). Neden araç hatası: kontrol her kamerada beklenen FPS'i CLI varsayımından (25/2 = 12.5) alıyordu; V2 23.98 fps
+olduğundan cam2'nin beklenen değeri **11.99**'dur (telemetrideki `expected_processed`). Düzeltme: `model_checks` artık
+kameranın kendi telemetri beklentisini kullanır (`expected_basis`: telemetry / cli_fps), test eklendi. Aynı veri model
+yeniden çalıştırılmadan yeniden puanlandı → `result.rescored.json`; özgün `result.json` değiştirilmedi.
+
+| Ölçülen | cam1 (V1) | cam2 (V2) | Plan eşiği |
+|---|---|---|---|
+| İşlenen FPS p50 / p05 | 12.57 / 12.42 (beklenen 12.5) | 11.97 / 11.89 (beklenen 11.99) | ≥ 0.98 × beklenen ✓ |
+| Lag p95 (dosya zaman çizelgesi) | −0.064 sn, eğim 0.06 sn/saat | −0.058 sn, eğim 0.76 sn/saat (0.013 sn/dk) | ≤ 0.5 sn; eğim ≤ 0.1 sn/dk ✓ |
+| Inference p50 / p95 / p99 (ms) | 15.0 / 31.3 / 42.0 | 15.2 / 32.7 / 46.9 | p95 ≤ 45 ✓ (FAZ 9: 29.5–30.9) |
+| Kare süresi p95 / p99 (ms) | 52.1 / 65.9 | 53.5 / 68.4 | p95 ≤ 80 ✓ |
+| Yeniden başlatma | yok (tek `instance_id`) | yok | — |
+
+- Adalet: iki kamera da kendi beklentisinin ~%100'ünde (100.5 % / 99.9 %). GPU paylaşımı inference p50'yi artırmadı
+  (S1 16.9 ms → S2 15.0 / 15.2 ms); p95 31–33 ms, S1 (33.5) ile aynı düzeyde.
+- Kaynak: cihaz belleği en yüksek 1184 MiB (sınır 3600), durdurmadan 10 sn sonra 625 MiB (öncesi 637); sistem RAM en
+  düşük 3425 MB (taban 1024); artık süreç 0.
+- Olay teslimi: 104 benzersiz olay sahte ingest'e ulaştı, eksik 0, outbox'ta 172 satır `delivered`, bekleyen/ölü/karantina
+  0; 68 rapor, 15 147 kare gönderimi.
+
+Geçersiz ilk deneme (dürüstlük): aynı gece ilk S2 koşusu (`20261207T214119Z_perfB2_model_steady_2cam`) **sistem
+python'ı** ile başlatıldı; supervisor dedektörü aynı yorumlayıcıyla açtığından dedektör her denemede 0.5 sn'de
+`ModuleNotFoundError: torch` ile çöktü, devre kesici açıldı ve model hiç yüklenmedi (tüm ölçümler `null`). Sonuç S2
+için **geçersizdir**, performans verisi değildir. Neden, kayıtları saklayan kısa bir yeniden üretimle doğrulandı
+(supervisor olayları + detector.log). Önlem: `perfbench model --execute` artık yorumlayıcıda `torch`/`ultralytics`
+yoksa süreç başlatmadan BLOCKED (`interpreter_missing_modules`) döner; test eklendi. Not: perfbench dedektör/supervisor
+çıktısını kaydetmiyor ve geçici çalışma klasörünü siliyor — teşhis için bu kayıtların saklanması ileride eklenmeli.
+
 ## 7. Sonuç tablosu
 
 | Bölüm | Durum |
 |---|---|
 | 07-B.0 preflight | **BLOCKED** (RAM 1.83 GB < 2.62 GB) — CUDA uyumluluğu PASS |
-| Gerçek koşu aracı (`perfbench model --execute`) | HAZIR — sahte yükle doğrulandı, modelle çalıştırılmadı |
+| Gerçek koşu aracı (`perfbench model --execute`) | HAZIR — sahte yükle doğrulandı; gerçek modelle 07-B.1, 07-B.2 ve S5'te kullanıldı |
 | 07-B.1 tek kamera CUDA (OFFLINE) | **PASS** — FPS 12.56, inference p95 33.5 ms, frame p95 50.8 ms, VRAM +255 MiB, artık süreç 0 (araç kontrol hatası düzeltildi, aynı veri yeniden puanlandı) |
 | 07-B.2 supervisor GPU recovery (işçi) | **PASS** — yeni işçi 12.3 sn, ana süreç değişmedi, VRAM 998 → 776 MiB bırakıldı, yeniden yüklemede büyüme yok, artık süreç 0 |
 | 07-B.2 ana süreç / supervisor çökmesi (S5) | **PASS** — (a) yeni işçi 10.2 sn, supervisor değişmedi; (b) Job Object eski ağacı kapattı, yeni supervisor ile işçi 5.2 sn; her ikisinde VRAM ~1019 → 808 MiB, artık süreç 0 |
-| 07-B.3 1/2/4 kamera ölçekleme | NOT_RUN |
+| 07-B.3 S2 iki kamera (OFFLINE) | **PASS** — cam1 FPS 12.57 / cam2 11.97 (kendi beklentilerinin ~%100'ü), inference p95 31.3 / 32.7 ms, frame p95 52.1 / 53.5 ms, VRAM en çok 1184 MiB, olay eksik 0, artık süreç 0 (araç kontrol hatası düzeltildi, aynı veri yeniden puanlandı; sistem python'ı ile yapılan ilk deneme geçersiz) |
+| 07-B.3 S3 dört kamera | NOT_RUN (≥ 7.4 GB boş RAM gerekir) |
 | FIFO/fresh gerçek RTSP | BLOCKED (RTSP kamera erişimi yok) |
 | Detection safety (E-01–E-04) | NOT_RUN |
 | Production GO/NO-GO | Değerlendirilmedi — gerçek ölçüm yok |

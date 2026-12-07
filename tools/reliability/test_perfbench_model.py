@@ -79,6 +79,37 @@ def test_without_execute_flag_never_starts_even_if_resources_ok(monkeypatch, tmp
     assert r["verdict"] == "BLOCKED" and r["reason"].startswith("not_executed")
 
 
+def test_real_run_blocked_when_interpreter_lacks_torch(monkeypatch, tmp_path):
+    monkeypatch.setattr(perfbench, "preflight", _pass_preflight)
+    monkeypatch.setattr(perfbench, "interpreter_missing_modules", lambda *a, **k: ["torch"])
+    monkeypatch.setattr(perfbench.subprocess, "Popen", lambda *a, **k: pytest.fail("başlatılmamalıydı"))
+    r = perfbench.run_model(_args(execute=True), tmp_path)
+    assert r["verdict"] == "BLOCKED" and r["reason"].startswith("interpreter_missing_modules")
+    assert r["interpreter"]["missing_modules"] == ["torch"]
+
+
+def test_model_checks_use_each_cameras_own_expected_fps():
+    """V2 23.98 fps -> beklenen 11.99; sabit 12.5 kullanılsaydı 11.9 yanlışlıkla FAIL olurdu (S2, 2026-12-08)."""
+    inst = lambda fps, exp: {"i": {"connected_samples": 300, "fps_window": {"p50": fps}, "expected_fps": exp,
+                                   "lag_sec": {"p95": -0.05},
+                                   "latency_ms_last_window": {"inference_ms": {"p95": 34.0}, "frame_ms": {"p95": 55.0}}}}
+    res = {"cameras": ["cam1", "cam2", "cam3"],
+           "summary": {"cameras": {"cam1": {"by_instance": inst(12.46, 12.5)}, "cam2": {"by_instance": inst(11.89, 11.99)},
+                                   "cam3": {"by_instance": inst(11.89, None)}}},
+           "delivery": {"outbox_states": {}, "missing": 0, "bad_bodies": 0},
+           "gpu": {"max_device_mem_mb": 1100, "tripped": False}, "leftover_processes": 0}
+    fps = {c["check"]: c for c in perfbench.model_checks(res, _args(cams=3)) if c["check"].endswith("_fps_p50")}
+    assert fps["cam1_fps_p50"]["ok"] and fps["cam1_fps_p50"]["expected"] == 12.5
+    assert fps["cam2_fps_p50"]["ok"] and fps["cam2_fps_p50"]["expected"] == 11.99
+    assert fps["cam2_fps_p50"]["expected_basis"] == "telemetry"
+    assert not fps["cam3_fps_p50"]["ok"] and fps["cam3_fps_p50"]["expected_basis"] == "cli_fps"   # telemetri yok -> 12.5
+
+
+def test_interpreter_missing_modules_reports_absent_and_present():
+    assert perfbench.interpreter_missing_modules(sys.executable, ("json", "no_such_mod_ppe_xyz")) == ["no_such_mod_ppe_xyz"]
+    assert perfbench.interpreter_missing_modules(r"C:\no\such\python.exe", ("json",)) == ["json"]
+
+
 def test_cli_defaults_are_explicit_640_stride2_plan_only(monkeypatch, tmp_path):
     seen = {}
     monkeypatch.setattr(perfbench, "OUT", tmp_path)

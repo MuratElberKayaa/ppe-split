@@ -623,8 +623,11 @@ def model_checks(res: dict, a) -> list:
         inst = ((cams.get(cid) or {}).get("by_instance") or {})
         longest = max(inst.values(), key=lambda v: v.get("connected_samples") or 0, default=None) or {}
         fps = (longest.get("fps_window") or {}).get("p50")
-        checks.append({"check": f"{cid}_fps_p50", "value": fps, "expected": exp, "min": round(0.98 * exp, 3),
-                       "ok": fps is not None and fps >= 0.98 * exp})
+        # beklenen FPS kameranın KENDİ kaynağından (V2 23.98 fps -> 11.99); telemetri yoksa CLI varsayımı (--fps/stride)
+        cexp = longest.get("expected_fps") or exp
+        checks.append({"check": f"{cid}_fps_p50", "value": fps, "expected": cexp, "min": round(0.98 * cexp, 3),
+                       "expected_basis": "telemetry" if longest.get("expected_fps") else "cli_fps",
+                       "ok": fps is not None and fps >= 0.98 * cexp})
         lag = (longest.get("lag_sec") or {}).get("p95")
         checks.append({"check": f"{cid}_lag_p95_sec", "value": lag, "max": lim[0], "ok": lag is not None and lag <= lim[0]})
         lat = longest.get("latency_ms_last_window") or {}
@@ -742,6 +745,22 @@ def _leftovers(pids: set) -> int:
     return n
 
 
+DETECTOR_MODULES = ("torch", "ultralytics")
+
+
+def interpreter_missing_modules(python: str, modules=DETECTOR_MODULES) -> list:
+    """Supervisor dedektörü bu yorumlayıcıyla başlatır; modül eksikse dedektör 0.5 sn'de çöker ve koşu boşa gider
+    (2026-12-08: sistem python'ı ile S2 böyle FAIL oldu). Yalnız import edilebilirlik denetlenir (model yüklenmez)."""
+    code = "import importlib.util,sys;print(','.join(m for m in sys.argv[1:] if importlib.util.find_spec(m) is None))"
+    try:
+        r = subprocess.run([python, "-c", code, *modules], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return list(modules)
+    if r.returncode != 0:
+        return list(modules)
+    return [m for m in r.stdout.strip().split(",") if m]
+
+
 def run_model(a, out: Path) -> dict:
     cams = [f"cam{i + 1}" for i in range(a.cams)]
     pf = preflight("model", a.cams, out)
@@ -761,6 +780,12 @@ def run_model(a, out: Path) -> dict:
     if not getattr(a, "execute", False):
         res.update(verdict="BLOCKED", reason="not_executed (--execute verilmedi: kullanıcı onayı gerekir)")
         return res
+    if not getattr(a, "entry", None):                      # gerçek dedektör: yorumlayıcıda torch/ultralytics şart
+        missing = interpreter_missing_modules(sys.executable)
+        res["interpreter"] = {"python": sys.executable, "missing_modules": missing}
+        if missing:
+            res.update(verdict="BLOCKED", reason="interpreter_missing_modules (dedektör venv python'ı ile çalıştırın)")
+            return res
     from evaluation.isolation import assert_env_isolated
     tmp = Path(tempfile.mkdtemp(prefix="perfB2-", dir=str(out)))
     sink = Sink().start()
