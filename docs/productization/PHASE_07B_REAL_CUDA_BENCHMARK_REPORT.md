@@ -1,6 +1,6 @@
 # FAZ 07-B — Gerçek CUDA ve kamera kapasitesi doğrulaması
 
-Durum: **07-B.0 PREFLIGHT = BLOCKED (RAM)**. 07-B.1–07-B.3 ve FIFO/fresh karşılaştırması **NOT_RUN**: kullanıcı onayı
+Durum: **07-B.1 tek kamera OFFLINE CUDA = PASS** (2026-12-07, bkz. §6c). İlk ön kontrol (2026-11-23) RAM nedeniyle BLOCKED idi. 07-B.2–07-B.3 ve FIFO/fresh karşılaştırması **NOT_RUN**: kullanıcı onayı
 ve kaynak koşulu bekleniyor. Bu belgede hiçbir gerçek model sonucu yoktur; sahte yük ile tamamlanmış gösterilmemiştir.
 
 Tarih: 2026-11-23 · Worktree `C:\Users\PC\Desktop\ppe-split-integration` · Dal `integration/faz-01` · HEAD `22fb4aa`
@@ -136,13 +136,55 @@ değişmedi** (yalnız ön kontrol + plan, çıkış 3). Gerçek koşu yalnız `
 | Regresyon | tools 69 geçti / 1 atlandı; detector 782 geçti; secret audit PASS |
 | Sınır | Gerçek modelle hiç çalıştırılmadı; ölçüm doğruluğu gerçek CUDA koşusunda ayrıca gözden geçirilecek |
 
+## 6c. 07-B.1 — Tek kamera OFFLINE CUDA BENCHMARK (2026-12-07, gerçek model)
+
+Kullanıcı RAM'i boşalttı ve "başlat" dedi. Ön kontrol PASS (kullanılabilir 3609 MB ≥ 2624; GPU 620 MiB, 46 °C).
+Komut `perfbench.py model --cams 1 --seconds 630 --execute`; çıktı
+`tools/reliability/output/20261207T172426Z_perfB2_model_1cam/` (Git dışı). Kaynak V1 (dosya, gerçek zaman hızı,
+döngü) — **gerçek RTSP değildir**. Ayarlar: IMGSZ 640, stride 2, STREAM_WIDTH 640, CONF 0.25, ByteTrack, fifo, CUDA:0.
+
+**Karar: PASS (yeniden puanlama ile).** Koşu `result.json`'da FAIL yazdı: tek başarısız kontrol `cam1_fps_p50 = null`
+idi — **araç hatası** (kontrol özet alanını yanlış yoldan okuyordu; ölçüm vardı: 12.56). Kontrol düzeltildi, test
+güçlendirildi, AYNI ölçüm verisi yeniden puanlandı (`result.rechecked.json`; orijinal dosya değiştirilmedi). Model
+yeniden çalıştırılmadı.
+
+| Ölçüm (30 sn ısınma sonrası, 604.5 sn pencere, 302 örnek) | Değer | Plan kabulü | FAZ 9 |
+|---|---|---|---|
+| İşlenen FPS p50 (p05 / max) | **12.56** (12.42 / 32.3*) — beklenen 12.5 | ≥ 12.25 ✓ | 12.42 |
+| İşlenen kare | 7699 (kaynak 15 398; stride ile atlanan 7699; yük kaynaklı düşme 0, kod çözme hatası 0) | — | — |
+| Lag p50 / p95 / max (dosya zaman çizelgesi) | −0.081 / −0.060 / −0.036 sn; eğim +0.06 sn/sa | p95 ≤ 0.5 ✓ | −0.08 |
+| `inference_ms` p50 / p95 / p99 / max | 16.9 / **33.5** / 39.0 / 45.2 | p95 ≤ 40 ✓, p99 ≤ 100 ✓ | p95 32.3 |
+| `frame_ms` p50 / p95 / p99 / max | 31.5 / **50.8** / 59.9 / 107.9 | p95 ≤ 80 ✓, p99 ≤ 250 ✓ | p95 50.1 |
+| Diğer bileşenler p95 (ms) | kaynak bekleme 2.0, ön işleme 5.1, son işleme 3.7, ByteTrack 1.2, karar 0.09, çizim 4.3, gönderim 0.10 | — | — |
+| Kamera işçisi RSS p50 / max | 1356 / 1468 MB (USS p50 977 MB) | — | 1.0–1.6 GB |
+| Dedektör ana süreç RSS | ~504–520 MB; supervisor 28 MB | — | — |
+| Ağaç toplamı RSS / USS / commit (max) | 2025 / 1575 / 3439 MB | — | — |
+| Sistem kullanılabilir RAM min / p50 | 1714 / 2742 MB (RamGuard en düşük 1679 MB; taban 1024) | > 1024 ✓ | — |
+| CPU (sistem) p50 / p95 | %13.4 / %22.1; dedektör ağacı p50 %71 (~0.7 çekirdek) | — | — |
+| GPU kullanım p50 / p95 / max | %26 / %43 / %52; sıcaklık max 50 °C | — | — |
+| GPU cihaz belleği | önce 752 → çalışırken max 1007 MiB (**+255 MiB**, cihaz geneli) → durdurmadan 10 sn ve 30 sn sonra 740 MiB | ≤ 3600 ✓; tabana dönüş ✓ | ~215 MB/kamera |
+| Toplayıcı yükü | CPU p50 %7, RSS 65 MB | CPU p95 ≤ %5 ✗ (p95 %9.3) | — |
+| Süreç temizliği | durdurma sonrası artık süreç **0** | ✓ | — |
+| Outbox / teslim | 42 rapor teslim; bekleyen/ölü/karantina 0; sahte ingest geçersiz gövde 0; kare gönderimi 7698 | ✓ | — |
+| Teslim gecikmesi (rapor) `delivery_live_ms` p50 / p95 | 3.0 / 13.3 ms (n=42; p99 yetersiz örnek) | p95 ≤ 500 ✓ | — |
+
+\* FPS max 32.3: video döngüsündeki run başlangıcı (tek pencere); p05 12.42 sabit akışı gösterir.
+
+Notlar ve sınırlar:
+- **Olay (incident) üretilmedi:** 10 dakikada V1'de olay yok → `event_to_outbox_ms` n=0, olay teslim bütünlüğü bu
+  koşuda **NOT_TESTED** (yalnız rapor teslimi doğrulandı). `unevaluated_persons` bayrağı görüldü (kapsam bilgisi).
+- **Model yükleme ve ilk çıkarım süresi ayrı ölçülmedi** (ısınma penceresinde kaldı; araç bunu henüz ayrı alan olarak
+  kaydetmiyor) → NOT_MEASURED.
+- Toplayıcı CPU p95 %9.3, plan önerisi %5'in üstünde (2 sn aralık, GPU sorgusu dahil); ölçümü bozmadı ama raporlanır.
+- GPU belleği cihaz genelidir (WDDM); başka uygulamaların (Steam, tarayıcı vb.) payı tabanda (752 MiB) vardır.
+
 ## 7. Sonuç tablosu
 
 | Bölüm | Durum |
 |---|---|
 | 07-B.0 preflight | **BLOCKED** (RAM 1.83 GB < 2.62 GB) — CUDA uyumluluğu PASS |
 | Gerçek koşu aracı (`perfbench model --execute`) | HAZIR — sahte yükle doğrulandı, modelle çalıştırılmadı |
-| 07-B.1 tek kamera CUDA | NOT_RUN (BLOCKED: RAM 898 MB < 2624 MB) |
+| 07-B.1 tek kamera CUDA (OFFLINE) | **PASS** — FPS 12.56, inference p95 33.5 ms, frame p95 50.8 ms, VRAM +255 MiB, artık süreç 0 (araç kontrol hatası düzeltildi, aynı veri yeniden puanlandı) |
 | 07-B.2 supervisor GPU recovery | NOT_RUN |
 | 07-B.3 1/2/4 kamera ölçekleme | NOT_RUN |
 | FIFO/fresh gerçek RTSP | BLOCKED (RTSP kamera erişimi yok) |

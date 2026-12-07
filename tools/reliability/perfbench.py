@@ -618,11 +618,19 @@ def model_checks(res: dict, a) -> list:
     exp = round(a.fps / a.stride, 3)
     cams = (res.get("summary") or {}).get("cameras") or {}
     checks = []
+    lim = {1: (0.5, 40.0, 80.0), 2: (0.5, 45.0, 80.0)}.get(len(res["cameras"]), (1.0, 60.0, 120.0))  # plan S1-S3
     for cid in res["cameras"]:
-        c = cams.get(cid) or {}
-        fps = (c.get("fps") or {}).get("p50")
+        inst = ((cams.get(cid) or {}).get("by_instance") or {})
+        longest = max(inst.values(), key=lambda v: v.get("connected_samples") or 0, default=None) or {}
+        fps = (longest.get("fps_window") or {}).get("p50")
         checks.append({"check": f"{cid}_fps_p50", "value": fps, "expected": exp, "min": round(0.98 * exp, 3),
                        "ok": fps is not None and fps >= 0.98 * exp})
+        lag = (longest.get("lag_sec") or {}).get("p95")
+        checks.append({"check": f"{cid}_lag_p95_sec", "value": lag, "max": lim[0], "ok": lag is not None and lag <= lim[0]})
+        lat = longest.get("latency_ms_last_window") or {}
+        for name, mx in (("inference_ms", lim[1]), ("frame_ms", lim[2])):
+            v = (lat.get(name) or {}).get("p95")
+            checks.append({"check": f"{cid}_{name}_p95", "value": v, "max": mx, "ok": v is not None and v <= mx})
     d = res["delivery"]
     checks.append({"check": "outbox_no_pending_dead_quarantined", "states": d["outbox_states"],
                    "ok": all(d["outbox_states"].get(k, 0) == 0 for k in ("pending", "dead", "quarantined"))})

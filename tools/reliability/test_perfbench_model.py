@@ -140,3 +140,6 @@ def test_execute_path_end_to_end_with_fake_detector(monkeypatch, tmp_path):
         assert "CAMERA_CRED_CAM9" not in e["keys"] and "IMGSZ" in e["keys"]
     assert not any(out.glob("perfB2-*")), "geçici klasör silinmeliydi"
     assert {c["check"] for c in r["checks"]} >= {"cam1_fps_p50", "outbox_events_received", "no_leftover_processes"}
+    by = {c["check"]: c for c in r["checks"]}
+    for k in ("cam1_fps_p50", "cam1_lag_p95_sec", "cam1_inference_ms_p95", "cam1_frame_ms_p95"):
+        assert by[k]["value"] is not None, k                           # ölçüm gerçekten okunuyor (alan yolu doğru)
