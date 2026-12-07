@@ -683,6 +683,54 @@ def restart_eval(rs: dict, base_gpu, tol_mb: float = 50.0) -> list:
     ]
 
 
+def crash_eval(rs: dict, base_gpu, tol_mb: float = 50.0, recover_max_sec: float = 60.0) -> list:
+    """S5: dedektör ana süreci (a) veya supervisor (b) çökmesi. Eski ağacın tamamen kapanması, kurtarma süresi ve
+    cihaz geneli GPU belleğinin süreç çıkışından sonra tabana dönmesi birlikte değerlendirilir."""
+    tl = rs.get("gpu_timeline") or []
+    k = rs.get("killed_at_sec")
+    pre = rs.get("gpu_before_kill_mb")
+    after_kill = [m for t, m in tl if k is not None and k < t <= k + 10 and m is not None]
+    late = [m for t, m in tl if k is not None and t >= k + 60 and m is not None]
+    released_to = min(after_kill) if after_kill else None
+    steady_after = max(late) if late else None
+    sc = rs.get("scenario")
+    checks = [
+        {"check": "target_killed_owned", "role": rs.get("target_role"), "pid": rs.get("killed_pid"),
+         "ok": rs.get("killed_pid") is not None},
+        {"check": "old_tree_gone_within_10s", "old_pids": len(rs.get("old_pids") or []),
+         "alive_after_10s": rs.get("old_alive_after_10s"), "ok": rs.get("old_alive_after_10s") == 0},
+        {"check": f"recovered_within_{int(recover_max_sec)}s", "value_sec": rs.get("restart_sec"),
+         "max": recover_max_sec, "ok": rs.get("restart_sec") is not None and rs["restart_sec"] <= recover_max_sec},
+        {"check": "gpu_released_after_kill", "pre_kill_mb": pre, "min_10s_after_kill_mb": released_to,
+         "run_base_mb": base_gpu,
+         "ok": None not in (released_to, base_gpu) and released_to <= base_gpu + tol_mb},
+        {"check": "gpu_no_growth_after_restart", "pre_kill_mb": pre, "max_after_60s_mb": steady_after,
+         "tolerance_mb": tol_mb, "ok": None not in (pre, steady_after) and steady_after <= pre + tol_mb},
+    ]
+    if sc == "detector_crash":
+        checks.append({"check": "supervisor_unchanged", "before": rs.get("sup_before"), "after": rs.get("sup_after"),
+                       "ok": rs.get("sup_before") is not None and rs.get("sup_before") == rs.get("sup_after")})
+        checks.append({"check": "detector_main_replaced", "before": rs.get("main_before"),
+                       "after": rs.get("main_after"),
+                       "ok": bool(rs.get("main_after")) and not set(rs["main_after"]) & set(rs.get("main_before") or [])})
+    if sc == "supervisor_restart":
+        checks.append({"check": "new_supervisor_started", "before": rs.get("sup_before"), "after": rs.get("sup_after"),
+                       "ok": rs.get("sup_after") is not None and rs.get("sup_after") != rs.get("sup_before")})
+    return checks
+
+
+def _alive(pids) -> int:
+    n = 0
+    for pid in pids:
+        try:
+            pr = psutil.Process(pid)
+            if pr.is_running() and pr.status() != psutil.STATUS_ZOMBIE:
+                n += 1
+        except psutil.Error:
+            pass
+    return n
+
+
 def _leftovers(pids: set) -> int:
     n = 0
     for pid in pids:
@@ -739,7 +787,8 @@ def run_model(a, out: Path) -> dict:
     seen, stop_reason = {sup}, "duration"
     scenario = getattr(a, "scenario", "steady")
     kill_at = getattr(a, "kill_at", None) or a.seconds / 2
-    rs = {"scenario": scenario, "gpu_timeline": []} if scenario == "worker_restart" else None
+    rs = ({"scenario": scenario, "gpu_timeline": []}
+          if scenario in ("worker_restart", "detector_crash", "supervisor_restart") else None)
     probe = getattr(a, "gpu_probe", None) or _gpu_used_mb
     last_gpu = -1.0
     try:
@@ -755,21 +804,65 @@ def run_model(a, out: Path) -> dict:
                     rs.update(killed_at_sec=round(el, 1), main_before=sorted(mains),
                               gpu_before_kill_mb=rs["gpu_timeline"][-1][1] if rs["gpu_timeline"] else None,
                               killed_pid=None)
-                    if workers:
-                        victim = psutil.Process(workers[0])
-                        if sup in [x.pid for x in victim.parents()]:      # sahiplik: yalnız bu koşunun ağacı
-                            victim.kill()
-                            rs["killed_pid"] = victim.pid
+                    rs["sup_before"], rs["workers_before"] = sup, sorted(workers)
+                    if scenario == "worker_restart":
+                        targets, role = workers[:1], "camera_worker"
+                    elif scenario == "detector_crash":
+                        deep = []                          # venv başlatıcısı + yorumlayıcı: en derindeki öldürülür
+                        for m in mains:
                             try:
-                                victim.wait(10)
-                                rs["killed_exited"] = True
-                            except psutil.TimeoutExpired:
-                                rs["killed_exited"] = False
+                                if not any(perfmon.classify(c.cmdline()) == "detector_main"
+                                           for c in psutil.Process(m).children()):
+                                    deep.append(m)
+                            except psutil.Error:
+                                pass
+                        targets, role = deep[:1], "detector_main"
+                    else:
+                        targets, role = [sup], "supervisor"
+                    rs["target_role"] = role
+                    rs["old_pids"] = sorted(set(workers) | set(mains) | ({sup} if role == "supervisor" else set()))
+                    for t in targets:
+                        try:
+                            victim = psutil.Process(t)
+                            owned = t == sup or sup in [x.pid for x in victim.parents()]   # sahiplik
+                            if not owned:
+                                continue
+                            victim.kill()
+                        except psutil.Error:
+                            continue
+                        rs["killed_pid"] = t
+                        try:
+                            victim.wait(10)
+                            rs["killed_exited"] = True
+                        except psutil.TimeoutExpired:
+                            rs["killed_exited"] = False
+                    if role == "supervisor" and rs.get("killed_pid"):
+                        try:
+                            p.wait(30)
+                        except subprocess.TimeoutExpired:
+                            pass
+                        t_old = time.monotonic()
+                        while _alive(rs["old_pids"]) and time.monotonic() - t_old < 10:
+                            time.sleep(0.2)
+                        rs["old_alive_after_10s"] = _alive(rs["old_pids"])
+                        p = subprocess.Popen(cmd, cwd=DET, env=env, stdout=subprocess.DEVNULL,
+                                             stderr=subprocess.DEVNULL)
+                        sup = _supervisor_interp(p.pid)
+                        col.set_root(sup)
+                        seen.add(sup)
+                        rs["sup_after"] = sup
+                    elif role != "supervisor" and rs.get("killed_pid"):
+                        rs["old_check_at"] = el + 10
                 elif rs.get("killed_pid") and rs.get("restart_sec") is None:
-                    new = [w for w in _tree_roles(sup).get("camera_worker", []) if w != rs["killed_pid"]]
+                    new = [w for w in _tree_roles(sup).get("camera_worker", [])
+                           if w not in (rs.get("workers_before") or [])]
                     if new:
                         rs["restart_sec"] = round(el - rs["killed_at_sec"], 1)
                         rs["new_pid"] = new[0]
+                if (rs.get("old_check_at") and el >= rs["old_check_at"] and "old_alive_after_10s" not in rs
+                        and rs.get("target_role") == "detector_main"):
+                    rs["old_alive_after_10s"] = _alive([x for x in rs["old_pids"]
+                                                        if x not in _tree_roles(sup).get("detector_main", [])])
             if guard.tripped.is_set():
                 stop_reason = "ram_floor"
                 break
@@ -786,6 +879,7 @@ def run_model(a, out: Path) -> dict:
             time.sleep(0.5)
         if rs is not None:
             rs["main_after"] = sorted(_tree_roles(sup).get("detector_main", []))
+            rs.setdefault("sup_after", sup)
     except KeyboardInterrupt:
         stop_reason = "user_interrupt"
     finally:
@@ -819,7 +913,8 @@ def run_model(a, out: Path) -> dict:
     res["checks"] = model_checks(res, a)
     if rs is not None:
         res["restart"] = rs
-        res["checks"] += restart_eval(rs, gpu_before)
+        res["checks"] += (restart_eval(rs, gpu_before) if scenario == "worker_restart"
+                          else crash_eval(rs, gpu_before))
     if stop_reason in ("ram_floor", "gpu_limit"):
         res["verdict"] = "ABORTED"
     elif stop_reason != "duration":
@@ -884,7 +979,8 @@ def main(argv=None) -> int:
     m.add_argument("--interval", type=float, default=2.0)
     m.add_argument("--gpu-limit-mb", type=int, default=GPU_LIMIT_MB)
     m.add_argument("--execute", action="store_true", help="gerçek modeli çalıştır (kullanıcı onayı)")
-    m.add_argument("--scenario", choices=("steady", "worker_restart"), default="steady")
+    m.add_argument("--scenario", choices=("steady", "worker_restart", "detector_crash", "supervisor_restart"),
+                   default="steady")
     m.add_argument("--kill-at", type=float, default=None, help="worker_restart: işçinin öldürüleceği sn (varsayılan yarı)")
     sub.add_parser("rtsp")
     a = ap.parse_args(argv)

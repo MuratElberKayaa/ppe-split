@@ -1,6 +1,6 @@
 # FAZ 07-B — Gerçek CUDA ve kamera kapasitesi doğrulaması
 
-Durum: **07-B.1 tek kamera OFFLINE CUDA = PASS** (§6c), **07-B.2 işçi GPU kurtarma = PASS** (§6d), 2026-12-07. İlk ön kontrol (2026-11-23) RAM nedeniyle BLOCKED idi. 07-B.3 ve FIFO/fresh karşılaştırması **NOT_RUN**: kullanıcı onayı
+Durum: **07-B.1 tek kamera OFFLINE CUDA = PASS** (§6c), **07-B.2 işçi GPU kurtarma = PASS** (§6d), **S5 ana süreç + supervisor çökmesi = PASS** (§6e), 2026-12-07. İlk ön kontrol (2026-11-23) RAM nedeniyle BLOCKED idi. 07-B.3 ve FIFO/fresh karşılaştırması **NOT_RUN**: kullanıcı onayı
 ve kaynak koşulu bekleniyor. Bu belgede hiçbir gerçek model sonucu yoktur; sahte yük ile tamamlanmış gösterilmemiştir.
 
 Tarih: 2026-11-23 · Worktree `C:\Users\PC\Desktop\ppe-split-integration` · Dal `integration/faz-01` · HEAD `22fb4aa`
@@ -204,6 +204,43 @@ kullanılmadı). Yeniden başlatma sonrası **ilk işlenen karenin** zamanı ayr
 yüklemesi ~27 sn'de başlıyor; ilk kare ≈ 30–40 sn, tahmin). Bu koşuda olay üretilmedi → olay replay/tekrar NOT_TESTED.
 Dedektör ana sürecinin ve supervisor'ın çökmesi (plan S5) bu koşuda yok → NOT_RUN.
 
+## 6e. S5 — Dedektör ana süreci ve supervisor çökmesi (2026-12-07, gerçek model)
+
+Araç: `--scenario detector_crash` (supervisor ağacındaki en derin `detector.py` yorumlayıcısı öldürülür; supervisor
+kendisi yeniden başlatır) ve `--scenario supervisor_restart` (bu koşunun supervisor yorumlayıcısı öldürülür; Job
+Object'in ağacı kapattığı 10 sn içinde doğrulanır; ardından test supervisor'ı elle yeniden başlatır, toplayıcı yeni
+köke bağlanır). Her ikisi 1 kamera, 330 sn, 120. sn'de; kendi ön kontrolleri PASS. Çıktılar
+`…/20261207T183143Z_perfB2_model_detector_crash_1cam/` ve `…/20261207T183756Z_perfB2_model_supervisor_restart_1cam/`.
+**Karar: ikisi de PASS.**
+
+| Ölçüm | (a) dedektör ana süreci | (b) supervisor |
+|---|---|---|
+| Öldürülen (sahiplik doğrulandı) | `detector_main` PID 3664 | supervisor PID 24380 |
+| Eski ağaç 10 sn içinde kapandı | 3 eski süreç → 0 canlı ✓ | 4 eski süreç (supervisor, 2 ana, işçi) → 0 canlı ✓ (Job Object) |
+| Yeni kamera işçisi görünme süresi | **10.2 sn** (≤ 60 ✓) | **5.2 sn** (yeni supervisor başlatıldıktan sonra; ≤ 60 ✓) |
+| Supervisor | değişmedi (19292) ✓ | yeni (8464) ✓ |
+| Dedektör ana süreci | yenilendi (3664/31720 → 31164/37160) ✓ | yenilendi ✓ |
+| GPU cihaz belleği öldürme öncesi → 10 sn içinde | 1018.5 → **809 MiB** ✓ | 1019 → **808 MiB** (koşu tabanı 808) ✓ |
+| Model yeniden yükleme | ~17 sn sonra artış (905 → 985 MiB) | ~10 sn sonra artış (906 → 986 MiB) |
+| Yeniden başlatmadan 60+ sn sonra en yüksek | 1033 MiB (öncesi 1018.5; ±50 içinde ✓) | 1033 MiB (öncesi 1019; ±50 içinde ✓) |
+| Kapanış sonrası 10 / 30 sn GPU | 809 / 808 MiB | 809 / 808 MiB |
+| FPS p50 / inference p95 / frame p95 | 12.62 / 35.5 / 61.1 ms | 12.65 / 28.9 / 50.3 ms |
+| Süreç örnekleri (`instances`) | 3 seri (ayrı, birleşmedi) | 3 seri |
+| Artık süreç / outbox | 0 / 17 rapor teslim, bekleyen-ölü 0 | 0 / 18 rapor teslim, bekleyen-ölü 0 |
+| Sistem RAM en düşük | 1813 MB | 3550 MB |
+
+Gözlem: yeniden yüklemeden sonra cihaz belleği 60 sn boyunca küçük adımlarla arttı (~985 → 1011 MiB). Kabul sınırı
+içinde ve tek kamera taban koşusundaki kararlı düzeye (~1003–1007 MiB) denk; CUDA önbellek ısınması ile uyumlu. Kalıcı
+sızıntı yargısı için uzun süreli koşu (plan S7) gerekir — bu fazda NOT_RUN.
+(a) koşusunda başlangıç tabanı 940 MiB'ti (başka bir uygulamanın geçici GPU kullanımı); öldürme sonrası 809 MiB'e
+indi — dedektör belleğinin tamamı serbest kaldı.
+
+Süreç notu (dürüstlük): bu senaryoların testleri yazılırken bir düzenleme hatası `test_execute_path_end_to_end` testinde
+`--entry` satırını yorum içine aldı; test üç kez ~16 sn **gerçek dedektörü** sahte ön kontrolle (RAM tabanı etkisiz)
+çalıştırdı. Yalıtım geçerliydi (yerel video, yerel sahte ingest, geçici klasörler, temizlenmiş ortam); artık süreç
+kalmadı. Önlem: test dosyasına, `--entry` olmadan `supervisor.py run` başlatan her testi düşüren otomatik koruma
+eklendi.
+
 ## 7. Sonuç tablosu
 
 | Bölüm | Durum |
@@ -212,7 +249,7 @@ Dedektör ana sürecinin ve supervisor'ın çökmesi (plan S5) bu koşuda yok �
 | Gerçek koşu aracı (`perfbench model --execute`) | HAZIR — sahte yükle doğrulandı, modelle çalıştırılmadı |
 | 07-B.1 tek kamera CUDA (OFFLINE) | **PASS** — FPS 12.56, inference p95 33.5 ms, frame p95 50.8 ms, VRAM +255 MiB, artık süreç 0 (araç kontrol hatası düzeltildi, aynı veri yeniden puanlandı) |
 | 07-B.2 supervisor GPU recovery (işçi) | **PASS** — yeni işçi 12.3 sn, ana süreç değişmedi, VRAM 998 → 776 MiB bırakıldı, yeniden yüklemede büyüme yok, artık süreç 0 |
-| 07-B.2 ana süreç / supervisor çökmesi (S5) | NOT_RUN |
+| 07-B.2 ana süreç / supervisor çökmesi (S5) | **PASS** — (a) yeni işçi 10.2 sn, supervisor değişmedi; (b) Job Object eski ağacı kapattı, yeni supervisor ile işçi 5.2 sn; her ikisinde VRAM ~1019 → 808 MiB, artık süreç 0 |
 | 07-B.3 1/2/4 kamera ölçekleme | NOT_RUN |
 | FIFO/fresh gerçek RTSP | BLOCKED (RTSP kamera erişimi yok) |
 | Detection safety (E-01–E-04) | NOT_RUN |

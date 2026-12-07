@@ -20,6 +20,18 @@ def _args(**kw):
     return SimpleNamespace(**base)
 
 
+@pytest.fixture(autouse=True)
+def _never_real_detector(monkeypatch):
+    """Güvenlik: preflight sahte olduğu için gerçek model (detector.py) bu testlerde ASLA başlatılmamalı."""
+    real = perfbench.subprocess.Popen
+
+    def guarded(cmd, *a, **k):
+        if "supervisor.py" in " ".join(map(str, cmd)) and "run" in cmd and "--entry" not in cmd:
+            pytest.fail("test gerçek dedektörü başlatmaya çalıştı (--entry yok)")
+        return real(cmd, *a, **k)
+    monkeypatch.setattr(perfbench.subprocess, "Popen", guarded)
+
+
 def _pass_preflight(*_a, **_k):
     return {"decision": "PASS", "checks": [], "abort_floor_mb": 1}
 
@@ -118,9 +130,10 @@ def test_execute_path_end_to_end_with_fake_detector(monkeypatch, tmp_path):
     monkeypatch.setenv("VIDEO_SOURCES", "rtsp://sizmamali")
     state = tmp_path / "state"
     state.mkdir()
-    plan = perfbench.fake_plan(["cam1"], 12, fps=25.0, stride=2, infer_ms=10.0, jitter_ms=1.0, events_every=10,
+    plan = perfbench.fake_plan(["cam1"], 16, fps=25.0, stride=2, infer_ms=10.0, jitter_ms=1.0, events_every=10,
                                scenario="steady")
-    a = _args(execute=True, seconds=12, entry=perfbench.DET / "tests" / "fake_detector.py", supervisor_min_mb=0,
+    # p95 için >= 20 örnek (0.5 sn aralık)
+    a = _args(execute=True, seconds=16, entry=perfbench.DET / "tests" / "fake_detector.py", supervisor_min_mb=0,
               gpu_probe=lambda: 123, after_scale=0.0,
               extra_env={"FAKE_PLAN": json.dumps([plan]), "FAKE_STATE_DIR": str(state), "FAKE_MAX_LIFETIME": "120",
                          "CAMERA_RECOVERY_MIN_AVAILABLE_MB": "0"})
@@ -131,7 +144,7 @@ def test_execute_path_end_to_end_with_fake_detector(monkeypatch, tmp_path):
     assert r["leftover_processes"] == 0 and r["process_tree_seen"] >= 2
     assert r["gpu"]["max_device_mem_mb"] == 123 and not r["gpu"]["tripped"]
     d = r["delivery"]
-    assert d["missing"] == 0 and d["bad_bodies"] == 0 and d["received_unique"] > 0
+    assert d["missing"] == 0 and d["bad_bodies"] == 0 and d["received_unique"] > 0, (d, r["summary"].get("cameras"))
     assert all(d["outbox_states"].get(k, 0) == 0 for k in ("pending", "dead", "quarantined"))
     assert (out / "samples.jsonl").is_file() and r["summary"].get("samples", 0) > 0
     envs = [json.loads(f.read_text(encoding="utf-8")) for f in state.glob("env_*.json")]
@@ -185,3 +198,42 @@ def test_worker_restart_end_to_end_kills_only_own_worker(monkeypatch, tmp_path):
     assert r["restart"]["new_pid"] != r["restart"]["killed_pid"]
     assert r["leftover_processes"] == 0 and r["stop_reason"] == "duration"
     assert (r["summary"]["cameras"]["cam1"]["instances"] or 0) >= 2                     # ayrı süreç örneği serisi
+
+
+# ---------------------------------------------------------------- 07-B.2 / S5 ana süreç ve supervisor çökmesi
+def test_crash_eval_requires_old_tree_gone_and_gpu_back():
+    rs = {"scenario": "supervisor_restart", "target_role": "supervisor", "killed_pid": 1, "old_pids": [1, 2, 3],
+          "old_alive_after_10s": 0, "killed_at_sec": 100, "restart_sec": 25, "gpu_before_kill_mb": 1000,
+          "sup_before": 1, "sup_after": 9, "gpu_timeline": [(101, 760), (170, 1000)]}
+    assert all(c["ok"] for c in perfbench.crash_eval(rs, 750))
+    orphan = dict(rs, old_alive_after_10s=1, gpu_timeline=[(101, 990), (170, 1000)])     # Job Object çalışmadı
+    by = {c["check"]: c for c in perfbench.crash_eval(orphan, 750)}
+    assert not by["old_tree_gone_within_10s"]["ok"] and not by["gpu_released_after_kill"]["ok"]
+    det = dict(rs, scenario="detector_crash", target_role="detector_main", sup_after=1, main_before=[4],
+               main_after=[4])                                                            # ana süreç değişmedi
+    by = {c["check"]: c for c in perfbench.crash_eval(det, 750)}
+    assert by["supervisor_unchanged"]["ok"] and not by["detector_main_replaced"]["ok"]
+
+
+@pytest.mark.parametrize("scenario", ["detector_crash", "supervisor_restart"])
+def test_s5_end_to_end_with_fake_detector(monkeypatch, tmp_path, scenario):
+    monkeypatch.setattr(perfbench, "preflight", _pass_preflight)
+    state = tmp_path / "state"
+    state.mkdir()
+    plan = perfbench.fake_plan(["cam1"], 30, fps=25.0, stride=2, infer_ms=10.0, jitter_ms=1.0, events_every=10,
+                               scenario="steady")
+    a = _args(execute=True, seconds=30, scenario=scenario, kill_at=6,
+              entry=perfbench.DET / "tests" / "fake_detector.py", supervisor_min_mb=0, gpu_probe=lambda: 123,
+              after_scale=0.0,
+              extra_env={"FAKE_PLAN": json.dumps([plan]), "FAKE_STATE_DIR": str(state), "FAKE_MAX_LIFETIME": "120",
+                         "CAMERA_RECOVERY_MIN_AVAILABLE_MB": "0"})
+    out = tmp_path / "out"
+    out.mkdir()
+    r = perfbench.run_model(a, out)
+    by = {c["check"]: c for c in r["checks"]}
+    keys = ["target_killed_owned", "old_tree_gone_within_10s", "recovered_within_60s"]
+    keys += ["supervisor_unchanged", "detector_main_replaced"] if scenario == "detector_crash" \
+        else ["new_supervisor_started"]
+    for k in keys:
+        assert by[k]["ok"], (k, by[k], r["restart"])
+    assert r["leftover_processes"] == 0 and r["stop_reason"] == "duration"
