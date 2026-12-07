@@ -9,14 +9,18 @@ Profiller
              Model kapasitesini KANITLAMAZ (origin=synthetic).
   decode     Profil B1: izinli yerel videoların (V1..V3) yalnız OpenCV kod çözme maliyeti (çevrimdışı throughput;
              gerçek zamanlı gecikme DEĞİL). Model yüklenmez.
-  model      Profil B2: gerçek YOLO ile çevrimdışı video — bu fazda YALNIZ ön kontrol: RAM yetersizse BLOCKED; yeterli
-             olsa bile çalıştırılmaz (FAZ 07-B, kullanıcı onayı). Komut planı yazılır.
+  model      Profil B2 (FAZ 07-B): gerçek YOLO + CUDA ile ÇEVRİMDIŞI video (OFFLINE CUDA BENCHMARK; gerçek RTSP değil).
+             Varsayılan: yalnız ön kontrol + plan (çalıştırmaz). '--execute' (kullanıcı onayı) + ön kontrol PASS ise
+             supervisor altında gerçek detector.py; yalnız yerel V1/V2, yerel sahte ingest, geçici outbox/kilit,
+             DETECTOR_ENV_FILE=none, kamera/kimlik ortam anahtarları temizlenir. IMGSZ/VID_STRIDE AÇIKÇA verilir.
+             Durdurma: RAM tabanı, GPU cihaz belleği sınırı, süre, Ctrl+C. Otomatik tekrar deneme yok.
   rtsp       Profil C: gerçek RTSP kamera erişimi yok -> BLOCKED (plan: PHASE_07B_CUDA_BENCHMARK_PLAN.md).
 
   python tools/reliability/perfbench.py preflight --profile fake --cams 4
   python tools/reliability/perfbench.py fake --cams 2 --seconds 40 --scenario steady
   python tools/reliability/perfbench.py decode --videos V1,V2,V3
-  python tools/reliability/perfbench.py model --cams 1
+  python tools/reliability/perfbench.py model --cams 1                       (yalnız plan)
+  python tools/reliability/perfbench.py model --cams 1 --seconds 630 --execute
   python tools/reliability/perfbench.py rtsp
 
 Çıktı: tools/reliability/output/<UTC>_perf_<profil>/ (result.json, samples.jsonl, summary.md) — Git dışı.
@@ -26,6 +30,7 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -520,16 +525,224 @@ def run_decode(a, out: Path) -> dict:
 
 
 # ---------------------------------------------------------------- Profil B2 / C
+# Kamera / kimlik / dashboard / DB yapılandırması taşıyan ortam anahtarları: gerçek koşuda alt sürece ASLA geçmez
+# (yalnız perfbench'in verdiği yerel videolar ve yerel sahte ingest kullanılır).
+SCRUB_EXACT = {"VIDEO_SOURCES", "VIDEO_SOURCE", "CAMERA_CONFIG_FILE", "STORE_CREDENTIAL_CAMERAS",
+               "CAMERA_CREDENTIAL_SOURCE", "PPE_CAMERA_STORE_CREDENTIALS", "PPE_CAMERA_CONFIG_VERSIONS",
+               "DASHBOARD_URL", "INGEST_TOKEN", "DATABASE_URL", "PGPASSWORD", "PGHOST", "PGUSER", "PGDATABASE",
+               "LIVE_FRAME_POLICY", "LIVE_QUEUE_CAPACITY", "LIVE_MAX_FRAME_AGE_SEC", "LIVE_GAP_WARN_SEC"}
+SCRUB_PREFIX = ("SOURCE_", "YOUTUBE_", "CAMERA_CRED_", "FAKE_")
+GPU_LIMIT_MB = 3600                       # 4 GB kartta kritik seviye (plan §6); aşılırsa koşu durur
+
+
+def model_sources(cams: int) -> list:
+    """camN -> V1/V2 dönüşümlü (3. ve 4. kamera aynı videoları TEKRAR kullanır; bağımsız içerik değildir)."""
+    vids = [VIDEOS["V1"], VIDEOS["V2"]]
+    return [f"[cam{i + 1}]cam{i + 1}={vids[i % 2]}" for i in range(cams)]
+
+
+def model_env(base: dict, tmp: Path, sink_url: str, a) -> dict:
+    """Gerçek dedektör ortamı. Üretim .env okunmaz; kamera/kimlik/DB anahtarları silinir; ayarlar AÇIKÇA yazılır."""
+    env = {k: v for k, v in base.items()
+           if k.upper() not in SCRUB_EXACT and not k.upper().startswith(SCRUB_PREFIX)}
+    env.update(DETECTOR_ENV_FILE="none", VIDEO_SOURCES=",".join(model_sources(a.cams)), DASHBOARD_URL=sink_url,
+               INGEST_TOKEN="perfbench-local-sink", OUTBOX_DIR=str(tmp / "outbox"),
+               PPE_CAMERA_LOCK_DIR=str(tmp / "camlocks"), DETECTOR_INSTANCE_LOCK="0",
+               MODEL_PATH=str(MODEL), DEVICE=str(a.device), IMGSZ=str(int(a.imgsz)), CONF="0.25",
+               TRACKER="bytetrack.yaml", VID_STRIDE=str(int(a.stride)), STREAM_WIDTH=str(int(a.stream_width)),
+               JPEG_QUALITY="80", BUFFER="1", LOOP="1", LIVE_FRAME_POLICY="fifo", HEALTH_EVERY="1",
+               PPE_PERF_ORIGIN="benchmark", PPE_BENCH_PROFILE=f"B2-offline-cuda-{a.cams}cam-imgsz{int(a.imgsz)}",
+               PYTHONIOENCODING="utf-8", CAMERA_RECOVERY_MIN_AVAILABLE_MB=str(REQUIREMENTS["model"]["floor_mb"]))
+    env.update(getattr(a, "extra_env", None) or {})        # yalnız testler (sahte dedektör planı)
+    return env
+
+
+def _gpu_used_mb():
+    return next((g.get("mem_used_mb") for g in perfmon.gpu_snapshot().get("gpus", [])), None)
+
+
+class GpuGuard(threading.Thread):
+    """Cihaz geneli GPU belleği sınırı aşarsa 'tripped'. Ölçülemeyen değer koşuyu durdurmaz (RAM koruması asıldır)
+    ama sayılır; en yüksek değer rapora yazılır."""
+
+    def __init__(self, limit_mb: int, probe=None, every: float = 2.0):
+        super().__init__(daemon=True, name="gpuguard")
+        self.limit, self.every = limit_mb, every
+        self.probe = probe or _gpu_used_mb
+        self.tripped = threading.Event()
+        self.max_seen, self.unmeasured = None, 0
+        self._halt = threading.Event()
+
+    def run(self):
+        while not self._halt.is_set():
+            try:
+                v = self.probe()
+            except Exception:                              # noqa: BLE001
+                v = None
+            if v is None:
+                self.unmeasured += 1
+            else:
+                self.max_seen = v if self.max_seen is None else max(self.max_seen, v)
+                if v > self.limit:
+                    self.tripped.set()
+            self._halt.wait(self.every)
+
+    def stop(self):
+        self._halt.set()
+
+
+def outbox_audit(outbox_dir: Path) -> dict:
+    """Koşu sonunda geçici outbox'taki satır durumları (salt okunur). Teslim edilenler saklama süresi sonunda silinir;
+    bu yüzden 'kalan' satırlar denetlenir: bekleyen/ölü/karantina 0 olmalı."""
+    states, files, event_ids = {}, 0, set()
+    for f in (sorted(outbox_dir.rglob("*")) if outbox_dir.is_dir() else []):
+        if not f.is_file() or f.name.endswith(("-wal", "-shm", "-journal")):
+            continue
+        try:
+            db = sqlite3.connect(f"file:{f.as_posix()}?mode=ro", uri=True, timeout=5)
+            try:
+                rows = db.execute("SELECT state, kind, msg_id FROM outbox").fetchall()
+            finally:
+                db.close()
+        except sqlite3.Error:
+            continue
+        files += 1
+        for st, kind, mid in rows:
+            states[st] = states.get(st, 0) + 1
+            if kind == "event":
+                event_ids.add(mid)
+    return {"files": files, "states": states, "event_ids": event_ids}
+
+
+def model_checks(res: dict, a) -> list:
+    exp = round(a.fps / a.stride, 3)
+    cams = (res.get("summary") or {}).get("cameras") or {}
+    checks = []
+    for cid in res["cameras"]:
+        c = cams.get(cid) or {}
+        fps = (c.get("fps") or {}).get("p50")
+        checks.append({"check": f"{cid}_fps_p50", "value": fps, "expected": exp, "min": round(0.98 * exp, 3),
+                       "ok": fps is not None and fps >= 0.98 * exp})
+    d = res["delivery"]
+    checks.append({"check": "outbox_no_pending_dead_quarantined", "states": d["outbox_states"],
+                   "ok": all(d["outbox_states"].get(k, 0) == 0 for k in ("pending", "dead", "quarantined"))})
+    checks.append({"check": "outbox_events_received", "missing": d["missing"], "ok": d["missing"] == 0})
+    checks.append({"check": "sink_bodies_valid", "bad": d["bad_bodies"], "ok": d["bad_bodies"] == 0})
+    checks.append({"check": "gpu_below_limit", "max_mb": res["gpu"]["max_device_mem_mb"], "limit_mb": a.gpu_limit_mb,
+                   "ok": not res["gpu"]["tripped"]})
+    checks.append({"check": "no_leftover_processes", "leftover": res["leftover_processes"],
+                   "ok": res["leftover_processes"] == 0})
+    return checks
+
+
+def _leftovers(pids: set) -> int:
+    n = 0
+    for pid in pids:
+        try:
+            if psutil.Process(pid).is_running():
+                n += 1
+        except psutil.Error:
+            pass
+    return n
+
+
 def run_model(a, out: Path) -> dict:
+    cams = [f"cam{i + 1}" for i in range(a.cams)]
     pf = preflight("model", a.cams, out)
     model = {"file": MODEL.name, "sha256": perfmon.file_sha256(MODEL) if MODEL.is_file() else None}
-    res = {"profile": "B2-model-offline", "cameras": a.cams, "preflight": pf, "model": model,
-           "verdict": "BLOCKED",
-           "reason": ("insufficient_resources" if pf["decision"] != "PASS"
-                      else "not_executed_in_faz07a (FAZ 07-B, kullanıcı onayı gerekir)"),
-           "planned": {"detector": "detector.py (gerçek best.pt + ByteTrack + PPEMonitor; kod değişmez)",
-                       "sources": "V1/V2 (izinli yerel video) gerçek zaman hızında", "sink": "yerel sahte ingest",
-                       "collector": "perfmon.py --root-pid <supervisor>", "plan": "PHASE_07B_CUDA_BENCHMARK_PLAN.md"}}
+    settings = {"device": str(getattr(a, "device", "0")), "imgsz": int(getattr(a, "imgsz", 640)), "conf": 0.25,
+                "tracker": "bytetrack.yaml", "vid_stride": int(getattr(a, "stride", 2)),
+                "stream_width": int(getattr(a, "stream_width", 640)), "buffer": 1, "live_frame_policy": "fifo",
+                "imgsz_explicit": True}
+    res = {"profile": "B2-model-offline", "label": "OFFLINE CUDA BENCHMARK", "cameras": cams,
+           "seconds": getattr(a, "seconds", None), "preflight": pf, "model": model, "settings": settings,
+           "sources": {c: Path(src.split("=", 1)[1]).name for c, src in zip(cams, model_sources(a.cams))},
+           "claim": "çevrimdışı dosya kaynağı; gerçek RTSP performansı DEĞİL; uçtan uca çekim->alarm gecikmesi ölçülmez",
+           "plan": "PHASE_07B_CUDA_BENCHMARK_PLAN.md"}
+    if pf["decision"] != "PASS":
+        res.update(verdict="BLOCKED", reason="insufficient_resources")
+        return res
+    if not getattr(a, "execute", False):
+        res.update(verdict="BLOCKED", reason="not_executed (--execute verilmedi: kullanıcı onayı gerekir)")
+        return res
+    from evaluation.isolation import assert_env_isolated
+    tmp = Path(tempfile.mkdtemp(prefix="perfB2-", dir=str(out)))
+    sink = Sink().start()
+    env = model_env(dict(os.environ), tmp, sink.url, a)
+    assert_env_isolated(env, context="perfbench model")
+    cmd = [sys.executable, str(DET / "supervisor.py"), "--run-dir", str(tmp / "run"), "run", "--python",
+           sys.executable, "--min-available-mb", str(getattr(a, "supervisor_min_mb", REQUIREMENTS["model"]["floor_mb"])),
+           "--poll-sec", "0.5",
+           "--status-every-sec", "1", "--startup-grace-sec", "120", "--camera-restart", "1"]
+    if getattr(a, "entry", None):
+        cmd += ["--entry", str(a.entry)]                    # yalnız testler (sahte dedektör)
+    guard = RamGuard(pf["abort_floor_mb"])
+    gguard = GpuGuard(a.gpu_limit_mb, probe=getattr(a, "gpu_probe", None), every=2.0)
+    gpu_before = _gpu_used_mb()
+    guard.start()
+    gguard.start()
+    t_start = time.monotonic()
+    p = subprocess.Popen(cmd, cwd=DET, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    sup = _supervisor_interp(p.pid)
+    col = perfmon.Collector(out, root_pid=sup, outbox_dir=tmp / "outbox", interval=a.interval,
+                            prov=perfmon.provenance(profile=env["PPE_BENCH_PROFILE"], cameras=cams, model_path=MODEL,
+                                                    extra={"settings": settings, "label": res["label"]}))
+    col.start()
+    seen, stop_reason = {sup}, "duration"
+    try:
+        while time.monotonic() - t_start < a.seconds:
+            if guard.tripped.is_set():
+                stop_reason = "ram_floor"
+                break
+            if gguard.tripped.is_set():
+                stop_reason = "gpu_limit"
+                break
+            if p.poll() is not None:
+                stop_reason = "supervisor_exited"
+                break
+            try:
+                seen |= {c.pid for c in psutil.Process(sup).children(recursive=True)}
+            except psutil.Error:
+                pass
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        stop_reason = "user_interrupt"
+    finally:
+        _stop_supervisor(tmp, env, p)
+        time.sleep(a.interval * 1.5)
+        col.stop({"aborted": stop_reason != "duration", "stop_reason": stop_reason})
+        guard.stop()
+        gguard.stop()
+        sink.stop()
+    left = _leftovers(seen)
+    after = {}
+    for label, wait in (("10s", 10.0), ("30s", 20.0)):    # süreç çıkışı + NVIDIA cihaz belleği birlikte
+        time.sleep(wait * getattr(a, "after_scale", 1.0))
+        after[label] = _gpu_used_mb()
+    rows, bad = perfmon.read_jsonl(out / "samples.jsonl")
+    summ = perfmon.summarize(rows, warmup_sec=a.warmup)
+    ob = outbox_audit(tmp / "outbox")
+    missing = ob["event_ids"] - sink.events
+    res.update(run_id=col.run_id, corrupt_lines=bad, summary=summ, stop_reason=stop_reason,
+               leftover_processes=left, process_tree_seen=len(seen),
+               ram_min_during_run_mb=round(guard.min_seen / MiB) if guard.min_seen else None,
+               gpu={"before_mb": gpu_before, "max_device_mem_mb": gguard.max_seen, "after_stop_mb": after,
+                    "tripped": gguard.tripped.is_set(), "unmeasured_samples": gguard.unmeasured,
+                    "scope": "device_wide (WDDM: süreç başına genelde N/A)"},
+               delivery={"received_unique": len(sink.events), "duplicates_received": sink.dupes,
+                         "reports": sink.reports, "frames": sink.frames, "bad_bodies": sink.bad,
+                         "outbox_files": ob["files"], "outbox_states": ob["states"],
+                         "outbox_events_remaining": len(ob["event_ids"]), "missing": len(missing),
+                         "note": "teslim edilen satırlar saklama süresi sonunda silinir; eksik = outbox'ta kalan olay "
+                                 "kimliklerinden sahte ingest'e ulaşmayanlar"})
+    res["checks"] = model_checks(res, a)
+    if stop_reason in ("ram_floor", "gpu_limit"):
+        res["verdict"] = "ABORTED"
+    elif stop_reason != "duration":
+        res["verdict"] = "FAIL"
+    else:
+        res["verdict"] = "PASS" if all(c["ok"] for c in res["checks"]) else "FAIL"
+    shutil.rmtree(tmp, ignore_errors=True)                 # geçici outbox/kilit; sonuçlar out/ altında
     return res
 
 
@@ -576,7 +789,17 @@ def main(argv=None) -> int:
     d.add_argument("--strides", type=lambda s: [int(x) for x in s.split(",")], default=[1, 2])
     d.add_argument("--max-seconds", type=float, default=0.0)
     m = sub.add_parser("model")
-    m.add_argument("--cams", type=int, default=1)
+    m.add_argument("--cams", type=int, choices=(1, 2, 4), default=1)
+    m.add_argument("--seconds", type=float, default=630)          # 30 sn ısınma + 10 dk
+    m.add_argument("--warmup", type=float, default=30)
+    m.add_argument("--imgsz", type=int, default=640)              # kod varsayılanı 960: burada AÇIKÇA 640
+    m.add_argument("--stride", type=int, default=2)
+    m.add_argument("--stream-width", type=int, default=640)       # FAZ 9 ile eşdeğer
+    m.add_argument("--device", default="0")
+    m.add_argument("--fps", type=float, default=25.0)             # V1 kaynak FPS (beklenen = fps/stride)
+    m.add_argument("--interval", type=float, default=2.0)
+    m.add_argument("--gpu-limit-mb", type=int, default=GPU_LIMIT_MB)
+    m.add_argument("--execute", action="store_true", help="gerçek modeli çalıştır (kullanıcı onayı)")
     sub.add_parser("rtsp")
     a = ap.parse_args(argv)
     if a.cmd == "preflight":
@@ -584,7 +807,7 @@ def main(argv=None) -> int:
         print(json.dumps(r, ensure_ascii=False, indent=1))
         return EXIT[r["decision"]]
     tag = {"fake": f"perfA_{getattr(a, 'scenario', '')}_{getattr(a, 'cams', '')}cam_{getattr(a, 'policy', '')}", "decode": "perfB1_decode",
-           "model": "perfB2_model", "rtsp": "perfC_rtsp"}[a.cmd]
+           "model": f"perfB2_model_{getattr(a, 'cams', '')}cam", "rtsp": "perfC_rtsp"}[a.cmd]
     out = OUT / f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}_{tag}"
     out.mkdir(parents=True, exist_ok=True)
     fn = {"fake": run_fake, "decode": run_decode, "model": run_model, "rtsp": run_rtsp}[a.cmd]

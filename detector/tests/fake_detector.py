@@ -30,6 +30,14 @@ def _alive_budget():
         os._exit(99)
 
 
+def _dash_url(default: str | None = None) -> str:
+    """FAKE_DASHBOARD_URL; yoksa gerçek dedektörün okuduğu DASHBOARD_URL (perfbench model yolu FAKE_* siler)."""
+    v = os.environ.get("FAKE_DASHBOARD_URL") or os.environ.get("DASHBOARD_URL") or default
+    if v is None:
+        raise KeyError("FAKE_DASHBOARD_URL")
+    return v
+
+
 def _outbox_dir() -> Path:
     return Path(os.environ["OUTBOX_DIR"]).resolve()
 
@@ -66,7 +74,7 @@ def worker(cid: str, opts: dict, inc_stop: str):
             ob.put_events(evs)                           # commit edildi: bundan sonra çökme olay kaybettirmez
             (Path(os.environ["FAKE_STATE_DIR"]) / f"emitted_{cid}.json").write_text(
                 json.dumps([e["event_id"] for e in evs]))
-        sender = outbox.DurableSender(cid, cid, os.environ["FAKE_DASHBOARD_URL"], "", ob,
+        sender = outbox.DurableSender(cid, cid, _dash_url(), "", ob,
                                       timeout=o.get("send_timeout", 1.0), backoff_base=0.05, backoff_max=0.3,
                                       status_path=ob_dir / f"{cid}.status.json", status_every=0.2,
                                       log=lambda m: None)
@@ -124,7 +132,7 @@ def worker_real(cid: str, opts: dict, stop):
     if opts.get("camlock"):
         import camlock
         src = (opts.get("sources") or {}).get(cid, f"rtsp://10.9.9.9/{cid}")
-        lock = camlock.acquire_for_worker(cid, src, os.environ.get("FAKE_DASHBOARD_URL", "http://dash.fake"),
+        lock = camlock.acquire_for_worker(cid, src, _dash_url("http://dash.fake"),
                                           wait=float(opts.get("camlock_wait", 1.0)), log=lambda m: None)  # noqa: F841
         (sd / f"lock_ok_{cid}_{os.getpid()}").write_text("x")
     ob_dir = _outbox_dir()
@@ -143,7 +151,7 @@ def worker_real(cid: str, opts: dict, stop):
                     "camera_id": cid, "type": "start", "t": i, "snapshot_b64": snap} for i in range(o["emit"])]
             ob.put_events(evs)
             (sd / f"emitted_{cid}_{os.getpid()}.json").write_text(json.dumps(evs))
-        sender = outbox.DurableSender(cid, cid, os.environ["FAKE_DASHBOARD_URL"], "", ob,
+        sender = outbox.DurableSender(cid, cid, _dash_url(), "", ob,
                                       timeout=o.get("send_timeout", 1.0), backoff_base=0.05, backoff_max=0.3,
                                       status_path=ob_dir / f"{cid}.status.json", status_every=0.2,
                                       log=lambda m: None)
