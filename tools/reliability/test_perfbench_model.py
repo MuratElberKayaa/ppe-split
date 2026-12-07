@@ -189,6 +189,78 @@ def test_execute_path_end_to_end_with_fake_detector(monkeypatch, tmp_path):
         assert by[k]["value"] is not None, k                           # ölçüm gerçekten okunuyor (alan yolu doğru)
 
 
+# ---------------------------------------------------------------- S7 uzun süreli
+def _lr_rows(hours=4.0, step=60.0, uss=lambda t: 900.0, handles=lambda t: 2000, vram=lambda t: 1100.0,
+             lag=lambda t: -0.08, rss=lambda t: 40.0, instance=lambda t: "i1"):
+    rows, t = [{"type": "run_start"}], 0.0
+    while t <= hours * 3600:
+        rows.append({"type": "sample", "mono": 1000.0 + t,
+                     "tree": {"processes": [{"role": "camera_worker", "id": f"w-{instance(t)}", "uss_mb": uss(t)},
+                                            {"role": "supervisor", "id": "s", "uss_mb": 15.0}],
+                              "totals": {"handles": handles(t)}},
+                     "gpu": {"gpus": [{"mem_used_mb": vram(t)}]},
+                     "cameras": {"cam1": {"state": "connected", "instance_id": instance(t), "lag_sec": {"current": lag(t)}}},
+                     "self": {"rss_mb": rss(t)}})
+        t += step
+    return rows
+
+
+def test_longrun_eval_passes_flat_series_and_ignores_first_hour():
+    warm = lambda t: 600.0 + min(t, 3000) / 3000 * 300               # noqa: E731  ilk saatte 300 MB büyüme (oturma)
+    by = {c["check"]: c for c in perfbench.longrun_eval(_lr_rows(uss=warm))}
+    assert all(c["ok"] for c in by.values()), by
+    assert by["worker_uss_slope_mb_per_h"]["value"] == pytest.approx(0.0, abs=1e-6)
+    assert by["longrun_window_after_settle_sec"]["value"] == pytest.approx(3 * 3600)
+
+
+def test_longrun_eval_flags_leak_handles_vram_lag_and_restarts():
+    by = {c["check"]: c for c in perfbench.longrun_eval(_lr_rows(
+        uss=lambda t: 900 + t / 3600 * 30, handles=lambda t: 2000 + int(t / 3600 * 50),
+        vram=lambda t: 1100 + t / 3600 * 25, lag=lambda t: -0.08 + t / 3600 * 0.2,
+        rss=lambda t: 40 + t / 3600 * 10, instance=lambda t: "i1" if t < 7200 else "i2"))}
+    for k in ("handles_slope_per_h", "vram_slope_mb_per_h", "lag_slope_sec_per_h", "collector_rss",
+              "no_worker_restarts", "worker_uss_slope_mb_per_h"):
+        assert not by[k]["ok"], k
+    assert by["no_worker_restarts"]["instances"] == {"cam1": 2}
+    assert by["worker_uss_slope_mb_per_h"]["value"] == pytest.approx(30.0, rel=1e-3)   # yeniden başlayan işçi ayrı seri
+
+
+def test_longrun_eval_short_run_cannot_pass():
+    by = {c["check"]: c for c in perfbench.longrun_eval(_lr_rows(hours=1.05))}
+    assert not by["longrun_window_after_settle_sec"]["ok"]
+    assert by["worker_uss_slope_mb_per_h"]["value"] is None and not by["worker_uss_slope_mb_per_h"]["ok"]
+
+
+def test_read_samples_includes_rotated_files_oldest_first(tmp_path):
+    for name, seq in (("samples.jsonl.2", 1), ("samples.jsonl.1", 2), ("samples.jsonl", 3)):
+        (tmp_path / name).write_text(json.dumps({"type": "sample", "seq": seq}) + "\nbozuk\n", encoding="utf-8")
+    rows, bad = perfbench.read_samples(tmp_path)
+    assert [r["seq"] for r in rows] == [1, 2, 3] and bad == 3
+
+
+def test_longrun_end_to_end_stop_file_stops_cleanly(monkeypatch, tmp_path):
+    import threading
+    monkeypatch.setattr(perfbench, "preflight", _pass_preflight)
+    state = tmp_path / "state"
+    state.mkdir()
+    plan = perfbench.fake_plan(["cam1"], 60, fps=25.0, stride=2, infer_ms=10.0, jitter_ms=1.0, events_every=10,
+                               scenario="steady")
+    a = _args(execute=True, seconds=60, scenario="longrun", settle=0.0, entry=perfbench.DET / "tests" / "fake_detector.py",
+              supervisor_min_mb=0, gpu_probe=lambda: 123, after_scale=0.0,
+              extra_env={"FAKE_PLAN": json.dumps([plan]), "FAKE_STATE_DIR": str(state), "FAKE_MAX_LIFETIME": "120",
+                         "CAMERA_RECOVERY_MIN_AVAILABLE_MB": "0"})
+    out = tmp_path / "out"
+    out.mkdir()
+    threading.Timer(8.0, lambda: (out / "STOP").write_text("", encoding="utf-8")).start()
+    r = perfbench.run_model(a, out)
+    assert r["stop_reason"] == "user_stop" and r["verdict"] == "STOPPED", r.get("stop_reason")
+    assert r["leftover_processes"] == 0
+    names = {c["check"] for c in r["checks"]}
+    assert {"worker_uss_slope_mb_per_h", "vram_slope_mb_per_h", "no_worker_restarts"} <= names
+    by = {c["check"]: c for c in r["checks"]}
+    assert not by["longrun_window_after_settle_sec"]["ok"]            # < 10 dk: eğim kararı verilemez
+
+
 # ---------------------------------------------------------------- 07-B.2 işçi yeniden başlatma
 def test_restart_eval_uses_device_memory_after_process_exit():
     rs = {"killed_pid": 10, "killed_exited": True, "killed_at_sec": 100.0, "restart_sec": 8.0,

@@ -646,6 +646,95 @@ def model_checks(res: dict, a) -> list:
     return checks
 
 
+LONGRUN_LIMITS = {"worker_uss_mb_per_h": 20.0, "handles_per_h": 10.0, "vram_mb_per_h": 10.0, "lag_sec_per_h": 0.05,
+                  "collector_rss_mb": 100.0, "collector_rss_mb_per_h": 5.0}   # plan S7 (toplayıcı "sabit" = ≤ 5 MB/sa)
+
+
+def _series_slope(pts: list, min_window: float = perfmon.SLOPE_MIN_WINDOW_SEC):
+    """(t, y) noktaları; pencere < min_window ise eğim hesaplanmaz (None)."""
+    pts = [(t, y) for t, y in pts if y is not None]
+    if len(pts) < 3 or pts[-1][0] - pts[0][0] < min_window:
+        return None
+    return perfmon._slope_per_hour([t for t, _ in pts], [y for _, y in pts])
+
+
+def longrun_eval(rows: list, settle_sec: float = 3600.0, lim: dict = LONGRUN_LIMITS) -> list:
+    """S7: eğimler yalnız oturma süresinden (ilk saat) SONRA hesaplanır. İşçi USS eğimi süreç kimliği başına (yeniden
+    başlayan işçi ayrı seri), lag eğimi kamera örneği başına; karar USS ile (Windows çalışma kümesini kırpabilir)."""
+    samples = [r for r in rows if r.get("type") == "sample"]
+    if not samples:
+        return [{"check": "longrun_samples", "value": 0, "ok": False}]
+    t0 = samples[0]["mono"]
+    late = [r for r in samples if r["mono"] - t0 >= settle_sec]
+    win = round(late[-1]["mono"] - late[0]["mono"], 1) if late else 0.0
+    checks = [{"check": "longrun_window_after_settle_sec", "value": win, "settle_sec": settle_sec,
+               "min": perfmon.SLOPE_MIN_WINDOW_SEC, "ok": win >= perfmon.SLOPE_MIN_WINDOW_SEC}]
+    t = lambda r: r["mono"] - t0                                  # noqa: E731
+    workers, lags, instances = {}, {}, {}
+    for r in late:
+        for p in (r.get("tree") or {}).get("processes") or []:
+            if p.get("role") == "camera_worker":
+                workers.setdefault(p["id"], []).append((t(r), p.get("uss_mb")))
+        for cid, c in (r.get("cameras") or {}).items():
+            if not isinstance(c, dict):
+                continue
+            key = (cid, c.get("instance_id"))
+            if c.get("state") == "connected":
+                lags.setdefault(key, []).append((t(r), (c.get("lag_sec") or {}).get("current")))
+    for r in samples:
+        for cid, c in (r.get("cameras") or {}).items():
+            if isinstance(c, dict) and c.get("instance_id"):
+                instances.setdefault(cid, set()).add(c["instance_id"])
+    ws = {pid: _series_slope(pts) for pid, pts in workers.items()}
+    wv = [v for v in ws.values() if v is not None]
+    checks.append({"check": "worker_uss_slope_mb_per_h", "value": max(wv) if wv else None, "per_worker": ws,
+                   "max": lim["worker_uss_mb_per_h"], "ok": bool(wv) and max(wv) <= lim["worker_uss_mb_per_h"]})
+    hs = _series_slope([(t(r), ((r.get("tree") or {}).get("totals") or {}).get("handles")) for r in late])
+    checks.append({"check": "handles_slope_per_h", "value": hs, "max": lim["handles_per_h"],
+                   "ok": hs is not None and hs <= lim["handles_per_h"]})
+    gpu = lambda r: next(iter(((r.get("gpu") or {}).get("gpus") or [{}])), {}).get("mem_used_mb")  # noqa: E731
+    vs = _series_slope([(t(r), gpu(r)) for r in late])
+    checks.append({"check": "vram_slope_mb_per_h", "value": vs, "max": lim["vram_mb_per_h"],
+                   "scope": "device_wide", "ok": vs is not None and vs <= lim["vram_mb_per_h"]})
+    ls = {f"{cid}/{iid}": _series_slope(pts) for (cid, iid), pts in lags.items()}
+    lv = [v for v in ls.values() if v is not None]
+    checks.append({"check": "lag_slope_sec_per_h", "value": max(lv) if lv else None, "per_camera": ls,
+                   "max": lim["lag_sec_per_h"], "ok": bool(lv) and max(lv) <= lim["lag_sec_per_h"]})
+    rss = [(t(r), (r.get("self") or {}).get("rss_mb")) for r in samples]
+    rmax = max((y for _, y in rss if y is not None), default=None)
+    rs_ = _series_slope([(x, y) for x, y in rss if x >= settle_sec])
+    checks.append({"check": "collector_rss", "max_mb": rmax, "slope_mb_per_h": rs_, "limit_mb": lim["collector_rss_mb"],
+                   "max_slope": lim["collector_rss_mb_per_h"],
+                   "ok": rmax is not None and rmax < lim["collector_rss_mb"] and rs_ is not None
+                   and abs(rs_) <= lim["collector_rss_mb_per_h"]})
+    checks.append({"check": "no_worker_restarts", "instances": {c: len(v) for c, v in instances.items()},
+                   "ok": bool(instances) and all(len(v) == 1 for v in instances.values())})
+    return checks
+
+
+def read_samples(out: Path) -> tuple[list, int]:
+    """Döndürülmüş dosyalar dahil (samples.jsonl.2 -> .1 -> samples.jsonl, en eskiden yeniye)."""
+    rows, bad = [], 0
+    base = out / "samples.jsonl"
+    for p in [base.with_name(f"{base.name}.{i}") for i in (2, 1)] + [base]:
+        r, b = perfmon.read_jsonl(p)
+        rows += r
+        bad += b
+    return rows, bad
+
+
+def _keep_awake(on: bool) -> None:
+    """Windows: koşu süresince boşta uykuyu engelle (kapak kapatma/güç düğmesi engellenmez)."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+        ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if on else 0))
+    except (OSError, AttributeError):
+        pass
+
+
 def _tree_roles(sup: int) -> dict:
     """Yalnız BU koşunun supervisor ağacındaki süreçler (sahiplik: sup'un torunu olmak). Rol -> pid listesi."""
     out = {}
@@ -802,6 +891,8 @@ def run_model(a, out: Path) -> dict:
     gpu_before = _gpu_used_mb()
     guard.start()
     gguard.start()
+    if not getattr(a, "entry", None):
+        _keep_awake(True)
     t_start = time.monotonic()
     p = subprocess.Popen(cmd, cwd=DET, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     sup = _supervisor_interp(p.pid)
@@ -897,6 +988,9 @@ def run_model(a, out: Path) -> dict:
             if p.poll() is not None:
                 stop_reason = "supervisor_exited"
                 break
+            if (out / "STOP").exists():                     # ayrık (arka plan) koşuyu kontrollü durdurma
+                stop_reason = "user_stop"
+                break
             try:
                 seen |= {c.pid for c in psutil.Process(sup).children(recursive=True)}
             except psutil.Error:
@@ -914,12 +1008,13 @@ def run_model(a, out: Path) -> dict:
         guard.stop()
         gguard.stop()
         sink.stop()
+        _keep_awake(False)
     left = _leftovers(seen)
     after = {}
     for label, wait in (("10s", 10.0), ("30s", 20.0)):    # süreç çıkışı + NVIDIA cihaz belleği birlikte
         time.sleep(wait * getattr(a, "after_scale", 1.0))
         after[label] = _gpu_used_mb()
-    rows, bad = perfmon.read_jsonl(out / "samples.jsonl")
+    rows, bad = read_samples(out)
     summ = perfmon.summarize(rows, warmup_sec=a.warmup)
     ob = outbox_audit(tmp / "outbox")
     missing = ob["event_ids"] - sink.events
@@ -940,8 +1035,14 @@ def run_model(a, out: Path) -> dict:
         res["restart"] = rs
         res["checks"] += (restart_eval(rs, gpu_before) if scenario == "worker_restart"
                           else crash_eval(rs, gpu_before))
+    if scenario == "longrun":
+        res["longrun"] = {"settle_sec": getattr(a, "settle", 3600.0), "limits": LONGRUN_LIMITS}
+        res["checks"] += longrun_eval(rows, settle_sec=getattr(a, "settle", 3600.0))
+    del rows                                               # uzun koşuda örnekler büyük: bellekte tutulmaz
     if stop_reason in ("ram_floor", "gpu_limit"):
         res["verdict"] = "ABORTED"
+    elif stop_reason == "user_stop":
+        res["verdict"] = "STOPPED"
     elif stop_reason != "duration":
         res["verdict"] = "FAIL"
     else:
@@ -1004,9 +1105,10 @@ def main(argv=None) -> int:
     m.add_argument("--interval", type=float, default=2.0)
     m.add_argument("--gpu-limit-mb", type=int, default=GPU_LIMIT_MB)
     m.add_argument("--execute", action="store_true", help="gerçek modeli çalıştır (kullanıcı onayı)")
-    m.add_argument("--scenario", choices=("steady", "worker_restart", "detector_crash", "supervisor_restart"),
-                   default="steady")
+    m.add_argument("--scenario", choices=("steady", "worker_restart", "detector_crash", "supervisor_restart",
+                                          "longrun"), default="steady")
     m.add_argument("--kill-at", type=float, default=None, help="worker_restart: işçinin öldürüleceği sn (varsayılan yarı)")
+    m.add_argument("--settle", type=float, default=3600.0, help="longrun: eğimden önce dışlanan oturma süresi (sn)")
     sub.add_parser("rtsp")
     a = ap.parse_args(argv)
     if a.cmd == "preflight":
