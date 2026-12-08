@@ -1,6 +1,6 @@
 # FAZ 07-B — Gerçek CUDA ve kamera kapasitesi doğrulaması
 
-Durum: **07-B.1 tek kamera OFFLINE CUDA = PASS** (§6c), **07-B.2 işçi GPU kurtarma = PASS** (§6d), **S5 ana süreç + supervisor çökmesi = PASS** (§6e), 2026-12-07; **S2 iki kamera = PASS** (§6f), **S7 4 saat iki kamera uzun koşu = PASS** (§6g), **S9/S10 analizi** (§6h: S9 PASS bir belirsizlikle), **S4/S5 replay = PASS** (§6i: V2 + dashboard kesintisi; S10 PASS), 2026-12-08. İlk ön kontrol (2026-11-23) RAM nedeniyle BLOCKED idi. S3 (dört kamera) ve FIFO/fresh karşılaştırması **NOT_RUN**: kullanıcı onayı
+Durum: **07-B.1 tek kamera OFFLINE CUDA = PASS** (§6c), **07-B.2 işçi GPU kurtarma = PASS** (§6d), **S5 ana süreç + supervisor çökmesi = PASS** (§6e), 2026-12-07; **S2 iki kamera = PASS** (§6f), **S7 4 saat iki kamera uzun koşu = PASS** (§6g), **S9/S10 analizi** (§6h), **S9 kesin ölçüm = PASS** (§6j, tüm koşu histogramı), **S4/S5 replay = PASS** (§6i: V2 + dashboard kesintisi; S10 PASS), 2026-12-08. İlk ön kontrol (2026-11-23) RAM nedeniyle BLOCKED idi. S3 (dört kamera) ve FIFO/fresh karşılaştırması **NOT_RUN**: kullanıcı onayı
 ve kaynak koşulu bekleniyor. §6c–§6e gerçek model (best.pt, RTX 3050) sonuçlarıdır; hiçbir senaryo sahte yük ile tamamlanmış gösterilmemiştir.
 
 Tarih: 2026-11-23 · Worktree `C:\Users\PC\Desktop\ppe-split-integration` · Dal `integration/faz-01` · HEAD `22fb4aa`
@@ -434,6 +434,43 @@ sürümüyle yeniden koşuldu (ikinci tur, tablo).
 kesintisiyle birlikte, outbox'ta bekleyen her olay yeni süreçle eksiksiz ve tekrarsız teslim edildi. Açık kalan: olay
 üretilip outbox'a hiç yazılmadan (bellekte) kaybolan olay bu yöntemle görülemez (telemetri sayaç karşılaştırması).
 
+## 6j. S9 kesin ölçüm — iki kamera 40 dk, tüm koşu histogramıyla (2026-12-08, gerçek model)
+
+Komut `perfbench.py model --cams 2 --seconds 2400 --scenario steady --execute` (dedektör venv'i, V1 cam1 + V2 cam2,
+IMGSZ 640, stride 2), histogramlı telemetri (`054a013`). Ön kontrol PASS (6728 MB ≥ 4224). Çıktı
+`tools/reliability/output/20261208T142255Z_perfB2_model_steady_2cam/` (Git dışı). Koşu sırasında Steam ve Docker
+Desktop arayüzü açıktı (WSL VM ~0.7 GB).
+
+**Karar: PASS — 18/18.** Gecikme kontrolleri ilk kez tüm koşu (30 sn ısınma sonrası) histogramından; eşik aşım
+oranları kesin:
+
+| S9 / S2 ölçütü | cam1 (V1, n = 29 389 kare) | cam2 (V2, n = 28 265 kare) | Eşik |
+|---|---|---|---|
+| `inference_ms` p99 — 100 ms'yi aşan | **%0.27** (p99 ∈ (35, 40] ms) | **%0.67** (p99 ∈ (50, 60] ms) | ≤ %1 ✓ |
+| `frame_ms` p99 — 250 ms'yi aşan | %0.07 (p99 ∈ (100, 120] ms) | %0.06 (p99 ∈ (100, 120] ms) | ≤ %1 ✓ |
+| `inference_ms` p95 — 45 ms'yi aşan | %0.47 (p95 ≤ 30 ms) | %1.16 (p95 ≤ 30 ms) | ≤ %5 ✓ |
+| `frame_ms` p95 — 80 ms'yi aşan | %1.59 (p95 ≤ 50 ms) | %1.45 (p95 ≤ 50 ms) | ≤ %5 ✓ |
+| `event_to_outbox_ms` p95 — 30 ms'yi aşan | olay yok | %0 (n = 392; p95 ≤ 20 ms) | ≤ %5 ✓ |
+| FPS p50 / lag p95 | 12.55 / −0.056 sn | 11.97 / −0.053 sn | ✓ |
+
+Diğer: VRAM en çok 1198 MiB, durdurmadan 10 sn sonra 668 MiB; RAM en düşük 4218 MB; 396 olay, eksik/tekrar 0,
+outbox'ta 655 satır teslim; artık süreç 0; yeniden başlatma yok.
+
+**§6h bulgusunun yeniden değerlendirmesi (15–20. dk sonrası artış).** 5 dakikalık histogram farkları:
+
+| Dakika | 0–5 | 5–10 | 10–15 | 15–20 | 20–25 | 25–30 | 30–35 |
+|---|---|---|---|---|---|---|---|
+| cam1 `frame_ms` > 100 ms | 1.55 % | 1.39 % | 1.58 % | 1.42 % | 1.34 % | 1.39 % | 1.52 % |
+| cam2 `frame_ms` > 100 ms | 1.47 % | 1.34 % | 1.28 % | 1.14 % | 1.09 % | 1.12 % | 1.42 % |
+| cam2 `inference_ms` > 100 ms | 0.61 % | 0.75 % | 0.75 % | 0.67 % | 0.45 % | 0.67 % | 0.78 % |
+
+Bu koşuda **zamana bağlı bir artış yok**: > 100 ms kare oranı ilk dakikadan sonuna kadar %1.1–1.6 bandında düz.
+Yani S7'deki "15–20. dakikadan sonra" kalıbı koşu süresinin değil, o andaki **sistem durumunun** etkisi olarak
+görünüyor (S2 ~%< 1 ile başladı; bu koşu ilk dakikadan ~%1.4 ile — arka planda Steam/Docker arayüzü açıktı). Yaklaşık
+her 70 karede bir 100 ms'yi aşan kare, S9 eşiklerinin (frame p99 ≤ 250) çok altında; FPS ve lag etkilenmiyor. Kaynağı
+(zamanlanmayan döngü adımları vs. işletim sistemi zamanlaması) hâlâ belirlenmedi; S7 cam2 için §6h'deki "belirsiz"
+yargı o koşunun verisi için geçerli kalır, ama aynı yapılandırmada inference p99 ≤ 100 artık kesin olarak ölçüldü.
+
 ## 7. Sonuç tablosu
 
 | Bölüm | Durum |
@@ -445,7 +482,7 @@ kesintisiyle birlikte, outbox'ta bekleyen her olay yeni süreçle eksiksiz ve te
 | 07-B.2 ana süreç / supervisor çökmesi (S5) | **PASS** — (a) yeni işçi 10.2 sn, supervisor değişmedi; (b) Job Object eski ağacı kapattı, yeni supervisor ile işçi 5.2 sn; her ikisinde VRAM ~1019 → 808 MiB, artık süreç 0 |
 | 07-B.3 S2 iki kamera (OFFLINE) | **PASS** — cam1 FPS 12.57 / cam2 11.97 (kendi beklentilerinin ~%100'ü), inference p95 31.3 / 32.7 ms, frame p95 52.1 / 53.5 ms, VRAM en çok 1184 MiB, olay eksik 0, artık süreç 0 (araç kontrol hatası düzeltildi, aynı veri yeniden puanlandı; sistem python'ı ile yapılan ilk deneme geçersiz) |
 | 07-B.3 S7 iki kamera 4 saat (OFFLINE) | **PASS** — 20/20; ilk saat sonrası USS +0.88 MB/saat, handle −3.4/saat, VRAM −0.27 MB/saat, lag eğimi ~0, yeniden başlatma yok; FPS 12.55 / 11.97, inference p95 26.8 / 28.1 ms; olay eksik 0; RAM en düşük 1207 MB (WSL kaynaklı, taban 1024) |
-| S9 P95/P99 gecikme (analiz) | **PASS, bir belirsizlik** — frame p99 ≤ 250, olay→outbox p95 ≤ 21 ms, canlı teslim p95 ≤ 31 ms kanıtlı; S7 cam2 inference p99 ≤ 100 belirsiz (%0.08–1.26 aşım); S7'de 15–20. dk sonra frame p99 ~72 → ~110 ms kalıcı artış (sistem düzeyi, neden açık) |
+| S9 P95/P99 gecikme | **PASS** — §6j (40 dk, 2 kamera, tüm koşu histogramı, kesin): inference > 100 ms %0.27 / %0.67, frame > 250 ms %0.07 / %0.06, olay→outbox p95 ≤ 20 ms; canlı teslim p95 ≤ 31 ms (§6h). S7 cam2 p99 o koşu için belirsiz kalır (histogram yoktu). Frame > 100 ms ~%1.4 kuyruk: zamana bağlı değil, sistem durumuna bağlı görünüyor; kaynağı açık |
 | S10 outbox bütünlüğü | **PASS** — kararlı durumda eksik/ölü/karantina/tekrar 0 (S7 2384 olay); S4/S5 replay (§6i, V2 + 60 sn dashboard kesintisi): işçi / ana süreç / supervisor öldürmede bekleyen 9 / 12 / 10 olayın tamamı yeni süreçle teslim, tekrar 0. Açık: outbox'a hiç yazılmamış olay görülemez |
 | 07-B.3 S3 dört kamera | NOT_RUN (≥ 7.4 GB boş RAM gerekir) |
 | FIFO/fresh gerçek RTSP | BLOCKED (RTSP kamera erişimi yok) |
