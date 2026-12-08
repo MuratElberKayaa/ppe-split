@@ -359,6 +359,7 @@ def _hists(h) -> dict | None:
 ACCOUNTING = ("source_frames_observed", "frames_decoded", "frames_retrieved", "stride_skips", "queue_overflow_drops",
               "stale_drops", "submitted_to_inference", "processed_ok", "decode_failures", "upstream_drops",
               "backpressure_sec")
+EVENT_TYPES = ("start", "end", "ongoing")              # telemetry counters events_<tür>: ÜRETİLEN (outbox'a yazılmadan önce)
 
 
 def camera_from_health(h: dict, file_age_sec: float | None) -> dict | None:
@@ -376,7 +377,9 @@ def camera_from_health(h: dict, file_age_sec: float | None) -> dict | None:
     fr2 = perf.get("freshness") if isinstance(perf.get("freshness"), dict) else {}
     win = fr2.get("window") if isinstance(fr2.get("window"), dict) else {}
     inst = perf.get("instance_id")
+    cnt = h.get("counters") if isinstance(h.get("counters"), dict) else {}
     return {"camera_id": cid, "pid": num(h.get("pid")), "state": code(h.get("state")),
+            "events_produced": {k: num(cnt.get(f"events_{k}")) for k in EVENT_TYPES},
             "file_age_sec": num(file_age_sec, 2),
             "instance_id": inst if isinstance(inst, str) and _HEX_RE.match(inst) else None,
             "origin": code(perf.get("origin")), "profile": code(perf.get("profile")),
@@ -761,6 +764,10 @@ def _cameras(use: list) -> dict:
                          "queue": last.get("queue"),
                          "flags_seen": sorted({f for _, c in pts for f in (c.get("flags") or [])}),
                          "delivery_last": last.get("delivery"),
+                         # süreç ömrü sayaçları azalmaz: örneklerin en büyüğü (son örnek eksik/bozuksa da güvenli)
+                         "events_produced_last": {k: max((v for v in (((c.get("events_produced") or {}).get(k))
+                                                                      for _, c in pts) if isinstance(v, (int, float))),
+                                                         default=None) for k in EVENT_TYPES},
                          "accounting_last": last.get("accounting"), "freshness_last": last.get("freshness"),
                          "worker_rss_mb": _pcts([(c.get("resources") or {}).get("rss_mb") for _, c in pts])}
         out[cid] = {"instances": len(per), "restarts_observed": max(0, len(per) - 1), "by_instance": per}

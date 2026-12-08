@@ -151,6 +151,7 @@ class Sink:
         self.lock = threading.Lock()
         self.events, self.dupes, self.reports, self.frames, self.bad = set(), 0, 0, 0, 0
         self.outage, self.rejected, self.rejected_events = threading.Event(), 0, set()
+        self.by_cam_type = {}                              # (camera_id, tür) -> {event_id}: üretim sayacıyla karşılaştırma
         sink = self
 
         class H(BaseHTTPRequestHandler):
@@ -187,6 +188,7 @@ class Sink:
                                 if eid in sink.events:
                                     sink.dupes += 1
                                 sink.events.add(eid)
+                                sink.by_cam_type.setdefault((e.get("camera_id"), e.get("type")), set()).add(eid)
                     except (ValueError, AttributeError):
                         with sink.lock:
                             sink.bad += 1
@@ -261,11 +263,11 @@ def _stop_supervisor(tmp: Path, env: dict, p: subprocess.Popen) -> None:
 
 def fake_plan(cams: list, seconds: float, *, fps: float, stride: int, infer_ms: float, jitter_ms: float,
               events_every: int, scenario: str, policy: str = "fifo", capacity: int = 2,
-              max_age_sec: float = 1.0) -> dict:
+              max_age_sec: float = 1.0, lose_every: int = 0) -> dict:
     base = {"watch": "real", "cams": cams, "camlock": True,
             "perf": {"fps": fps, "stride": stride, "infer_ms": infer_ms, "jitter_ms": jitter_ms,
                      "events_every": events_every, "policy": policy, "capacity": capacity,
-                     "max_age_sec": max_age_sec},
+                     "max_age_sec": max_age_sec, "lose_every": lose_every},
             "outbox": {"send_timeout": 1.0}}
     if scenario == "worker_restart":
         base["workers"] = {cams[0]: [{"worker_exit_after": round(seconds / 3, 1)}, {}]}
@@ -648,24 +650,69 @@ def pending_events_snapshot(outbox_dir: Path) -> set | None:
 def outbox_audit(outbox_dir: Path) -> dict:
     """Koşu sonunda geçici outbox'taki satır durumları (salt okunur). Teslim edilenler saklama süresi sonunda silinir;
     bu yüzden 'kalan' satırlar denetlenir: bekleyen/ölü/karantina 0 olmalı."""
-    states, files, event_ids = {}, 0, set()
+    states, files, event_ids, by_cam_type = {}, 0, set(), {}
     for f in (sorted(outbox_dir.rglob("*")) if outbox_dir.is_dir() else []):
         if not f.is_file() or f.name.endswith(("-wal", "-shm", "-journal")):
             continue
         try:
             db = sqlite3.connect(f"file:{f.as_posix()}?mode=ro", uri=True, timeout=5)
             try:
-                rows = db.execute("SELECT state, kind, msg_id FROM outbox").fetchall()
+                rows = db.execute("SELECT state, kind, msg_id, event_type, body FROM outbox").fetchall()
             finally:
                 db.close()
         except sqlite3.Error:
             continue
         files += 1
-        for st, kind, mid in rows:
+        for st, kind, mid, etype, body in rows:
             states[st] = states.get(st, 0) + 1
             if kind == "event":
                 event_ids.add(mid)
-    return {"files": files, "states": states, "event_ids": event_ids}
+                try:
+                    cid = json.loads(body).get("camera_id")
+                except (TypeError, ValueError, AttributeError):
+                    cid = None
+                by_cam_type.setdefault((cid, etype), set()).add(mid)
+    return {"files": files, "states": states, "event_ids": event_ids, "by_cam_type": by_cam_type}
+
+
+EVENT_COUNT_TYPES = ("start", "end")                      # kritik türler; 'ongoing' outbox dolunca bilinçli atılabilir
+
+
+def event_count_eval(summ: dict, received: dict, remaining: dict) -> list:
+    """Dedektörün ÜRETTİĞİ olay sayısı (telemetri sayacı, outbox'a yazılmadan önce artar) ile sahte ingest'e ulaşan
+    ya da koşu sonunda outbox'ta duran olay kimliklerini kamera+tür bazında karşılaştırır. Outbox'a HİÇ yazılmadan
+    kaybolan olay (outbox denetiminin göremediği tek kayıp) üretilen > hesaplanan farkı olarak görünür.
+
+    Sayaçlar health dosyasından örneklenir: sert öldürülen sürecin son ~HEALTH_EVERY + örnek aralığı saniyesinde ürettiği
+    olaylar sayaca yansımamış olabilir. Bu yüzden kontrol ALT SINIRDIR (üretilen <= hesaplanan); fazlalık bilgi amaçlıdır."""
+    out = []
+    for cid, cam in sorted(((summ or {}).get("cameras") or {}).items()):
+        insts = dict((cam or {}).get("by_instance") or {})
+        # telemetri başlamadan alınan örnekler ('unknown' örnek, hiç bağlı değil) sayaç taşımaz: olay üretemezler.
+        # Bağlı örneği olup sayacı hiç okunamayan süreç ise ölçülemez kalır (aşağıda None -> kontrol geçmez).
+        idle = [k for k, v in insts.items() if not any(isinstance(x, (int, float)) for x in
+                                                         ((v or {}).get("events_produced_last") or {}).values())
+                and not (v or {}).get("connected_samples")]
+        for k in idle:
+            insts.pop(k)
+        row = {"check": f"{cid}_events_produced_vs_delivered", "instances": len(insts),
+               "ignored_instances_without_counters": len(idle), "by_type": {}}
+        ok = bool(insts)
+        for typ in EVENT_COUNT_TYPES + ("ongoing",):
+            vals = [((v or {}).get("events_produced_last") or {}).get(typ) for v in insts.values()]
+            produced = sum(vals) if vals and all(isinstance(x, (int, float)) for x in vals) else None
+            acc = (received.get((cid, typ)) or set()) | (remaining.get((cid, typ)) or set())
+            rec = len(received.get((cid, typ)) or ())
+            missing = None if produced is None else max(0, int(produced) - len(acc))
+            row["by_type"][typ] = {"produced": produced, "received_unique": rec,
+                                   "outbox_only": len(acc) - rec, "missing_lower_bound": missing,
+                                   "extra_over_counter": None if produced is None else max(0, len(acc) - int(produced))}
+            if typ in EVENT_COUNT_TYPES:
+                ok = ok and missing == 0
+        row["ok"] = ok
+        row["basis"] = "telemetry_counter_vs_sink_and_outbox_ids"
+        out.append(row)
+    return out
 
 
 def model_checks(res: dict, a) -> list:
@@ -1169,6 +1216,9 @@ def run_model(a, out: Path) -> dict:
                          "note": "teslim edilen satırlar saklama süresi sonunda silinir; eksik = outbox'ta kalan olay "
                                  "kimliklerinden sahte ingest'e ulaşmayanlar"})
     res["checks"] = model_checks(res, a)
+    with sink.lock:
+        received = {k: set(v) for k, v in sink.by_cam_type.items()}
+    res["checks"] += event_count_eval(summ, received, ob["by_cam_type"])
     if rs is not None:
         res["restart"] = rs
         res["checks"] += (restart_eval(rs, gpu_before) if scenario == "worker_restart"

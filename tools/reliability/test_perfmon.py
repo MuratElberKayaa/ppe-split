@@ -320,6 +320,17 @@ def _hist_health(processed, slow, fast, edges=None, schema=None):
     return doc
 
 
+def test_event_counters_are_whitelisted_numbers_and_summary_keeps_instance_max():
+    doc = _health()
+    doc["counters"] = {"events_start": 7, "events_end": 3, "events_ongoing": SECRET, "evil": 99}
+    c = perfmon.camera_from_health(doc, 1.0)
+    assert c["events_produced"] == {"start": 7, "end": 3, "ongoing": None}
+    assert SECRET not in json.dumps(c) and "evil" not in json.dumps(c["events_produced"])
+    later = dict(c, events_produced={"start": 9, "end": None, "ongoing": 1})   # son örnekte 'end' okunamadı
+    cams = perfmon._cameras([{"mono": 1.0, "cameras": {"cam1": c}}, {"mono": 2.0, "cameras": {"cam1": later}}])
+    assert cams["cam1"]["by_instance"]["a1b2c3d4e5f6"]["events_produced_last"] == {"start": 9, "end": 3, "ongoing": 1}
+
+
 def test_histogram_is_whitelisted_and_rejected_when_schema_or_edges_differ():
     c = perfmon.camera_from_health(_hist_health(100, 1, 9), 1.0)
     assert set(c["latency_hist_ms"]) == {"inference_ms"} and sum(c["latency_hist_ms"]["inference_ms"]["counts"]) == 10

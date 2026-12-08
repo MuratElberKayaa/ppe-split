@@ -183,15 +183,17 @@ def test_outbox_audit_reads_states_read_only(tmp_path):
     d = tmp_path / "ob"
     d.mkdir()
     db = sqlite3.connect(d / "cam1.sqlite")
-    db.execute("CREATE TABLE outbox (state TEXT, kind TEXT, msg_id TEXT)")
-    db.executemany("INSERT INTO outbox VALUES (?,?,?)",
-                   [("delivered", "event", "e1"), ("pending", "event", "e2"), ("dead", "report", "r1")])
+    db.execute("CREATE TABLE outbox (state TEXT, kind TEXT, msg_id TEXT, event_type TEXT, body TEXT)")
+    db.executemany("INSERT INTO outbox VALUES (?,?,?,?,?)",
+                   [("delivered", "event", "e1", "start", '{"camera_id":"cam1"}'),
+                    ("pending", "event", "e2", "end", "bozuk"), ("dead", "report", "r1", None, "{}")])
     db.commit()
     db.close()
     (d / "notes.txt").write_text("x")                                  # sqlite olmayan dosya atlanır
     r = perfbench.outbox_audit(d)
     assert r["files"] == 1 and r["states"] == {"delivered": 1, "pending": 1, "dead": 1}
     assert r["event_ids"] == {"e1", "e2"}
+    assert r["by_cam_type"] == {("cam1", "start"): {"e1"}, (None, "end"): {"e2"}}   # bozuk gövde: kamerasız
     assert perfbench.outbox_audit(tmp_path / "yok")["files"] == 0
 
 
@@ -285,6 +287,72 @@ def test_execute_path_end_to_end_with_fake_detector(monkeypatch, tmp_path):
     run = max(r["summary"]["cameras"]["cam1"]["by_instance"].values(),
               key=lambda v: v.get("connected_samples") or 0)["latency_ms_run"]          # kontrollerin kullandığı örnek
     assert run["inference_ms"]["n"] > 0 and run["inference_ms"]["share_above"]["100"] == 0.0   # sahte çıkarım ~10 ms
+    ev = by["cam1_events_produced_vs_delivered"]                       # üretim sayacı -> teslim çapraz kontrolü
+    assert ev["ok"] and ev["by_type"]["start"]["produced"] > 0, ev
+    assert ev["by_type"]["start"]["missing_lower_bound"] == 0
+
+
+# ---------------------------------------------------------------- olay sayacı çapraz kontrolü
+def _ev_summ(**insts):
+    return {"cameras": {"cam1": {"by_instance": {k: {"events_produced_last": v} for k, v in insts.items()}}}}
+
+
+def test_event_count_eval_sums_instances_and_unions_sink_with_outbox():
+    ids = {f"e{i}" for i in range(6)}
+    summ = _ev_summ(a={"start": 4, "end": 0, "ongoing": 9}, b={"start": 2, "end": 0, "ongoing": 0})
+    # 5 olay sink'te, 1 olay yalnız outbox'ta (bekliyor), 1 olay ikisinde de: toplam 6 = üretilen
+    by = perfbench.event_count_eval(summ, {("cam1", "start"): set(sorted(ids)[:5])},
+                                    {("cam1", "start"): {"e4", "e5"}})[0]
+    assert by["ok"] and by["instances"] == 2
+    s = by["by_type"]["start"]
+    assert (s["produced"], s["received_unique"], s["outbox_only"], s["missing_lower_bound"]) == (6, 5, 1, 0)
+    assert by["by_type"]["ongoing"]["missing_lower_bound"] == 9     # ongoing bilinçli atılabilir: rapor, kontrol değil
+
+
+def test_event_count_eval_flags_events_never_written_to_outbox():
+    summ = _ev_summ(a={"start": 5, "end": 3, "ongoing": 0})
+    rec = {("cam1", "start"): {"a", "b", "c", "d", "e"}, ("cam1", "end"): {"x", "y"}}   # 1 end hiç outbox'a girmedi
+    by = perfbench.event_count_eval(summ, rec, {})[0]
+    assert not by["ok"] and by["by_type"]["end"]["missing_lower_bound"] == 1
+    assert by["by_type"]["start"]["missing_lower_bound"] == 0
+
+
+def test_event_count_eval_unmeasurable_counter_cannot_pass():
+    by = perfbench.event_count_eval(_ev_summ(a={"start": None, "end": 0, "ongoing": 0}), {}, {})[0]
+    assert not by["ok"] and by["by_type"]["start"]["produced"] is None
+    # telemetri öncesi örnek grubu (sayaçsız, hiç bağlı değil) yok sayılır; bağlı ama sayaçsız süreç ölçülemez
+    none = {"start": None, "end": None, "ongoing": None}
+    summ = _ev_summ(unknown=none, a={"start": 1, "end": 0, "ongoing": 0})
+    by = perfbench.event_count_eval(summ, {("cam1", "start"): {"e"}}, {})[0]
+    assert by["ok"] and by["ignored_instances_without_counters"] == 1 and by["instances"] == 1
+    summ["cameras"]["cam1"]["by_instance"]["unknown"]["connected_samples"] = 5
+    assert not perfbench.event_count_eval(summ, {("cam1", "start"): {"e"}}, {})[0]["ok"]
+    assert perfbench.event_count_eval({"cameras": {}}, {}, {}) == []
+
+
+def test_event_loss_before_outbox_is_caught_end_to_end(monkeypatch, tmp_path):
+    """Outbox denetimi (delivery.missing) yalnız outbox'a YAZILMIŞ olayları görür; burada sahte dedektör her 3. olayı
+    sayıp hiç yazmıyor: outbox denetimi temiz kalır, üretim sayacı kontrolü kaybı yakalar."""
+    monkeypatch.setattr(perfbench, "preflight", _pass_preflight)
+    state = tmp_path / "state"
+    state.mkdir()
+    plan = perfbench.fake_plan(["cam1"], 16, fps=25.0, stride=2, infer_ms=10.0, jitter_ms=1.0, events_every=5,
+                               scenario="steady", lose_every=3)
+    a = _args(execute=True, seconds=16, entry=perfbench.DET / "tests" / "fake_detector.py", supervisor_min_mb=0,
+              gpu_probe=lambda: 123, after_scale=0.0,
+              extra_env={"FAKE_PLAN": json.dumps([plan]), "FAKE_STATE_DIR": str(state), "FAKE_MAX_LIFETIME": "120",
+                         "CAMERA_RECOVERY_MIN_AVAILABLE_MB": "0"})
+    out = tmp_path / "out"
+    out.mkdir()
+    r = perfbench.run_model(a, out)
+    by = {c["check"]: c for c in r["checks"]}
+    assert r["delivery"]["missing"] == 0                               # outbox denetimi kaybı GÖREMEZ
+    ev = by["cam1_events_produced_vs_delivered"]
+    s = ev["by_type"]["start"]
+    assert not ev["ok"] and s["missing_lower_bound"] >= 1, ev
+    # kaybolan = üretilenin ~1/3'ü; alt sınır bunu aşamaz (sayaç örneklemesi yalnız eksik sayabilir)
+    assert s["missing_lower_bound"] <= s["produced"] // 3 + 1, ev
+    assert r["verdict"] == "FAIL"
 
 
 # ---------------------------------------------------------------- S7 uzun süreli

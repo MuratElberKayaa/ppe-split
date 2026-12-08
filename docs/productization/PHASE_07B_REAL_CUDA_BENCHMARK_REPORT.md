@@ -471,6 +471,32 @@ her 70 karede bir 100 ms'yi aşan kare, S9 eşiklerinin (frame p99 ≤ 250) çok
 (zamanlanmayan döngü adımları vs. işletim sistemi zamanlaması) hâlâ belirlenmedi; S7 cam2 için §6h'deki "belirsiz"
 yargı o koşunun verisi için geçerli kalır, ama aynı yapılandırmada inference p99 ≤ 100 artık kesin olarak ölçüldü.
 
+## 6k. S10 açığı — üretim sayacı ile teslim çapraz kontrolü (2026-12-08, araç; gerçek koşu yok)
+
+Outbox denetimi (`delivery.missing`) yalnız outbox'a **yazılmış** olay kimliklerini görür. Dedektör bir olayı üretip
+outbox'a yazamadan kaybederse (yazım öncesi çökme, bellek yedeğinin dolması) o olay hiçbir listede görünmez. Bu açığı
+kapatmak için perfbench'e her model koşusunda çalışan yeni bir kontrol eklendi: `<kamera>_events_produced_vs_delivered`.
+
+- **Üretilen:** dedektör telemetrisinin `events_start` / `events_end` / `events_ongoing` sayaçları. Bunlar olay
+  `tel.frame()` içinde sayıldığında, `sender.submit()` (outbox yazımı) çağrılmadan **önce** artar. Sayaçlar health
+  dosyasından beyaz listeyle okunur (`perfmon.camera_from_health` → `events_produced`). Süreç başına en büyük değer
+  alınır, yeniden başlayan süreçlerin değerleri toplanır.
+- **Hesaplanan:** sahte ingest'e ulaşan benzersiz kimlikler ∪ koşu sonunda outbox'ta duran kimlikler. İkisi de kamera
+  ve tür bazında tutulur (sink `by_cam_type`, `outbox_audit` → `by_cam_type`).
+- **Kontrol:** `start` ve `end` için üretilen ≤ hesaplanan olmalı (`missing_lower_bound = 0`). `ongoing` yalnız
+  raporlanır, çünkü outbox dolunca bilinçli olarak atılabilir (FAZ 3 sözleşmesi).
+- **Sınır:** kontrol bir **alt sınırdır**. Sert öldürülen bir süreç son sağlık yazımından (`HEALTH_EVERY`, 5 sn) ve son
+  örnekten sonra olay ürettiyse, bunlar sayaca yansımamış olabilir ve sayaç düşük kalır; kayıp yine de daha az
+  gösterilebilir ama asla uydurulmaz. `protocol.enrich_event` sözleşme hatası yüzünden atılan olaylar da sayaca girmez
+  (logda "olay sözleşme dışı" satırıyla görünür). Telemetri başlamadan alınan, sayaçsız ve hiç bağlı olmayan örnek
+  grupları yok sayılır. Bağlı olup sayacı okunamayan bir süreç varsa kontrol geçmez.
+- **Doğrulama:** sahte dedektöre test amaçlı `lose_every` eklendi. Bu seçenekle her N. olay sayılıyor ama outbox'a hiç
+  yazılmıyor. Uçtan uca testte outbox denetimi temiz kalıyor (`missing = 0`), yeni kontrol ise kaybı yakalıyor ve
+  karar FAIL oluyor. Kayıpsız uçtan uca koşuda kontrol PASS veriyor.
+
+Eski koşular bu kontrolle yeniden puanlanamaz, çünkü sink o koşularda olayları kamera ve türe göre ayırmıyordu. Gerçek
+modelle ilk doğrulama bir sonraki model koşusunda (tercihen S4/S5 replay senaryoları) yapılacak.
+
 ## 7. Sonuç tablosu
 
 | Bölüm | Durum |
@@ -483,7 +509,7 @@ yargı o koşunun verisi için geçerli kalır, ama aynı yapılandırmada infer
 | 07-B.3 S2 iki kamera (OFFLINE) | **PASS** — cam1 FPS 12.57 / cam2 11.97 (kendi beklentilerinin ~%100'ü), inference p95 31.3 / 32.7 ms, frame p95 52.1 / 53.5 ms, VRAM en çok 1184 MiB, olay eksik 0, artık süreç 0 (araç kontrol hatası düzeltildi, aynı veri yeniden puanlandı; sistem python'ı ile yapılan ilk deneme geçersiz) |
 | 07-B.3 S7 iki kamera 4 saat (OFFLINE) | **PASS** — 20/20; ilk saat sonrası USS +0.88 MB/saat, handle −3.4/saat, VRAM −0.27 MB/saat, lag eğimi ~0, yeniden başlatma yok; FPS 12.55 / 11.97, inference p95 26.8 / 28.1 ms; olay eksik 0; RAM en düşük 1207 MB (WSL kaynaklı, taban 1024) |
 | S9 P95/P99 gecikme | **PASS** — §6j (40 dk, 2 kamera, tüm koşu histogramı, kesin): inference > 100 ms %0.27 / %0.67, frame > 250 ms %0.07 / %0.06, olay→outbox p95 ≤ 20 ms; canlı teslim p95 ≤ 31 ms (§6h). S7 cam2 p99 o koşu için belirsiz kalır (histogram yoktu). Frame > 100 ms ~%1.4 kuyruk: zamana bağlı değil, sistem durumuna bağlı görünüyor; kaynağı açık |
-| S10 outbox bütünlüğü | **PASS** — kararlı durumda eksik/ölü/karantina/tekrar 0 (S7 2384 olay); S4/S5 replay (§6i, V2 + 60 sn dashboard kesintisi): işçi / ana süreç / supervisor öldürmede bekleyen 9 / 12 / 10 olayın tamamı yeni süreçle teslim, tekrar 0. Açık: outbox'a hiç yazılmamış olay görülemez |
+| S10 outbox bütünlüğü | **PASS** — kararlı durumda eksik/ölü/karantina/tekrar 0 (S7 2384 olay); S4/S5 replay (§6i, V2 + 60 sn dashboard kesintisi): işçi / ana süreç / supervisor öldürmede bekleyen 9 / 12 / 10 olayın tamamı yeni süreçle teslim, tekrar 0. Outbox'a hiç yazılmamış olay için üretim sayacı çapraz kontrolü eklendi (§6k, sahte yükle doğrulandı; gerçek modelle henüz koşulmadı) |
 | 07-B.3 S3 dört kamera | NOT_RUN (≥ 7.4 GB boş RAM gerekir) |
 | FIFO/fresh gerçek RTSP | BLOCKED (RTSP kamera erişimi yok) |
 | Detection safety (E-01–E-04) | NOT_RUN |

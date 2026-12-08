@@ -194,6 +194,7 @@ def _perf_loop(cid, opts, stop, sender, lock, health, sd):
     src_fps, stride = float(p.get("fps", 10)), int(p.get("stride", 1))
     infer_ms, jitter = float(p.get("infer_ms", 10)), float(p.get("jitter_ms", 0))
     events_every = int(p.get("events_every", 0))
+    lose_every = int(p.get("lose_every", 0))       # TEST hata enjeksiyonu: üretilip outbox'a hiç yazılmayan olay
     period = stride / src_fps
     rng = _random.Random(p.get("seed", 7))
     nrng = np.random.default_rng(p.get("seed", 7))
@@ -234,6 +235,8 @@ def _perf_loop(cid, opts, stop, sender, lock, health, sd):
                            "camera_id": cid, "type": "start", "t": round(t, 2), "pid": idx, "missing": ["helmet"]}]
             img = nrng.integers(0, 255, (72, 128, 3), dtype=np.uint8)
             tel.frame(t=t, frame=img, persons=[], statuses={}, stage_ms={}, events=events)
+            if events and lose_every and (idx // events_every) % lose_every == 0:
+                events = []                                     # sayıldı (telemetri) ama hiç kalıcılaşmadı
             if events and sender is not None:
                 sender.submit(None, {}, events)
                 for e in events:
