@@ -471,7 +471,7 @@ her 70 karede bir 100 ms'yi aşan kare, S9 eşiklerinin (frame p99 ≤ 250) çok
 (zamanlanmayan döngü adımları vs. işletim sistemi zamanlaması) hâlâ belirlenmedi; S7 cam2 için §6h'deki "belirsiz"
 yargı o koşunun verisi için geçerli kalır, ama aynı yapılandırmada inference p99 ≤ 100 artık kesin olarak ölçüldü.
 
-## 6k. S10 açığı — üretim sayacı ile teslim çapraz kontrolü (2026-12-08, araç; gerçek koşu yok)
+## 6k. S10 açığı — üretim sayacı ile teslim çapraz kontrolü (2026-12-08 araç, 2026-12-09 gerçek model)
 
 Outbox denetimi (`delivery.missing`) yalnız outbox'a **yazılmış** olay kimliklerini görür. Dedektör bir olayı üretip
 outbox'a yazamadan kaybederse (yazım öncesi çökme, bellek yedeğinin dolması) o olay hiçbir listede görünmez. Bu açığı
@@ -494,8 +494,28 @@ kapatmak için perfbench'e her model koşusunda çalışan yeni bir kontrol ekle
   yazılmıyor. Uçtan uca testte outbox denetimi temiz kalıyor (`missing = 0`), yeni kontrol ise kaybı yakalıyor ve
   karar FAIL oluyor. Kayıpsız uçtan uca koşuda kontrol PASS veriyor.
 
-Eski koşular bu kontrolle yeniden puanlanamaz, çünkü sink o koşularda olayları kamera ve türe göre ayırmıyordu. Gerçek
-modelle ilk doğrulama bir sonraki model koşusunda (tercihen S4/S5 replay senaryoları) yapılacak.
+Eski koşular bu kontrolle yeniden puanlanamaz, çünkü sink o koşularda olayları kamera ve türe göre ayırmıyordu.
+
+**Gerçek model doğrulaması (2026-12-09).** §6i'deki üç replay senaryosu aynı komutla yeniden koşuldu (`--cams 1
+--videos V2 --seconds 240 --kill-at 120 --outage-before 60`, dedektör venv'i). Docker Desktop ve WSL kapatıldı, ön
+kontrolde boş RAM 3094 MB idi. Çıktılar `tools/reliability/output/20261208T2148…_worker_restart_1cam`,
+`…T2153…_detector_crash_1cam`, `…T2158…_supervisor_restart_1cam` (Git dışı); günlük
+`output/evcount_replay_v2_20261209.log`.
+
+| Ölçülen | İşçi yeniden başlatma | Dedektör ana süreci çökmesi | Supervisor yeniden başlatma |
+|---|---|---|---|
+| Karar | **PASS** (22/22) | **PASS** (23/23) | **PASS** (23/23) |
+| Süreç örneği (öldürülen + yeni) | 2 | 2 | 2 |
+| start: üretilen / ulaşan | 10 / 10 | 10 / 10 | 10 / 10 |
+| end: üretilen / ulaşan | 8 / 8 | 9 / 9 | 10 / 10 |
+| ongoing: üretilen / ulaşan | 17 / 17 | 19 / 19 | 20 / 20 |
+| Öldürmede bekleyen / yeni süreçle replay | 9 / 12 | 11 / 13 | 11 / 13 |
+| Eksik / tekrar | 0 / 0 | 0 / 0 | 0 / 0 |
+
+Üç senaryoda da üretilen ve ulaşan sayılar her türde **birebir eşit**: outbox'a yazılmadan kaybolan olay yok. Fark
+yok (`extra_over_counter = 0`): öldürülen sürecin sayaçları bu koşularda bayat kalmadı, yani alt sınır burada fiilen
+kesin sayım oldu. Bu öldürme anının (kesinti sırasında ~60 sn'lik bekleyen kuyruk) son sağlık yazımından sonra yeni olay
+üretmediği anlamına gelir; genel sınır yukarıda yazıldığı gibi geçerli kalır.
 
 ## 7. Sonuç tablosu
 
@@ -509,7 +529,7 @@ modelle ilk doğrulama bir sonraki model koşusunda (tercihen S4/S5 replay senar
 | 07-B.3 S2 iki kamera (OFFLINE) | **PASS** — cam1 FPS 12.57 / cam2 11.97 (kendi beklentilerinin ~%100'ü), inference p95 31.3 / 32.7 ms, frame p95 52.1 / 53.5 ms, VRAM en çok 1184 MiB, olay eksik 0, artık süreç 0 (araç kontrol hatası düzeltildi, aynı veri yeniden puanlandı; sistem python'ı ile yapılan ilk deneme geçersiz) |
 | 07-B.3 S7 iki kamera 4 saat (OFFLINE) | **PASS** — 20/20; ilk saat sonrası USS +0.88 MB/saat, handle −3.4/saat, VRAM −0.27 MB/saat, lag eğimi ~0, yeniden başlatma yok; FPS 12.55 / 11.97, inference p95 26.8 / 28.1 ms; olay eksik 0; RAM en düşük 1207 MB (WSL kaynaklı, taban 1024) |
 | S9 P95/P99 gecikme | **PASS** — §6j (40 dk, 2 kamera, tüm koşu histogramı, kesin): inference > 100 ms %0.27 / %0.67, frame > 250 ms %0.07 / %0.06, olay→outbox p95 ≤ 20 ms; canlı teslim p95 ≤ 31 ms (§6h). S7 cam2 p99 o koşu için belirsiz kalır (histogram yoktu). Frame > 100 ms ~%1.4 kuyruk: zamana bağlı değil, sistem durumuna bağlı görünüyor; kaynağı açık |
-| S10 outbox bütünlüğü | **PASS** — kararlı durumda eksik/ölü/karantina/tekrar 0 (S7 2384 olay); S4/S5 replay (§6i, V2 + 60 sn dashboard kesintisi): işçi / ana süreç / supervisor öldürmede bekleyen 9 / 12 / 10 olayın tamamı yeni süreçle teslim, tekrar 0. Outbox'a hiç yazılmamış olay için üretim sayacı çapraz kontrolü eklendi (§6k, sahte yükle doğrulandı; gerçek modelle henüz koşulmadı) |
+| S10 outbox bütünlüğü | **PASS** — kararlı durumda eksik/ölü/karantina/tekrar 0 (S7 2384 olay); S4/S5 replay (§6i, V2 + 60 sn dashboard kesintisi): işçi / ana süreç / supervisor öldürmede bekleyen 9 / 12 / 10 olayın tamamı yeni süreçle teslim, tekrar 0. Üretim sayacı çapraz kontrolü (§6k): üç çökme senaryosunda gerçek modelle start/end/ongoing üretilen = ulaşan (10/10, 8–10/8–10, 17–20/17–20), outbox'a yazılmadan kaybolan olay 0 |
 | 07-B.3 S3 dört kamera | NOT_RUN (≥ 7.4 GB boş RAM gerekir) |
 | FIFO/fresh gerçek RTSP | BLOCKED (RTSP kamera erişimi yok) |
 | Detection safety (E-01–E-04) | NOT_RUN |
