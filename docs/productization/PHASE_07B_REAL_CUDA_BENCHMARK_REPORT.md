@@ -1,6 +1,6 @@
 # FAZ 07-B — Gerçek CUDA ve kamera kapasitesi doğrulaması
 
-Durum: **07-B.1 tek kamera OFFLINE CUDA = PASS** (§6c), **07-B.2 işçi GPU kurtarma = PASS** (§6d), **S5 ana süreç + supervisor çökmesi = PASS** (§6e), 2026-12-07; **S2 iki kamera = PASS** (§6f), **S7 4 saat iki kamera uzun koşu = PASS** (§6g), 2026-12-08. İlk ön kontrol (2026-11-23) RAM nedeniyle BLOCKED idi. S3 (dört kamera) ve FIFO/fresh karşılaştırması **NOT_RUN**: kullanıcı onayı
+Durum: **07-B.1 tek kamera OFFLINE CUDA = PASS** (§6c), **07-B.2 işçi GPU kurtarma = PASS** (§6d), **S5 ana süreç + supervisor çökmesi = PASS** (§6e), 2026-12-07; **S2 iki kamera = PASS** (§6f), **S7 4 saat iki kamera uzun koşu = PASS** (§6g), **S9/S10 analizi** (§6h: S9 PASS bir belirsizlikle; S10 kararlı durumda PASS, replay kanıtlanmadı), 2026-12-08. İlk ön kontrol (2026-11-23) RAM nedeniyle BLOCKED idi. S3 (dört kamera) ve FIFO/fresh karşılaştırması **NOT_RUN**: kullanıcı onayı
 ve kaynak koşulu bekleniyor. §6c–§6e gerçek model (best.pt, RTX 3050) sonuçlarıdır; hiçbir senaryo sahte yük ile tamamlanmış gösterilmemiştir.
 
 Tarih: 2026-11-23 · Worktree `C:\Users\PC\Desktop\ppe-split-integration` · Dal `integration/faz-01` · HEAD `22fb4aa`
@@ -315,6 +315,66 @@ venv'i (`missing_modules` boş). Oturumdan bağımsız (WMI ile ayrık) başlat�
   kapalıyken güvenli payla çalışır; üretim makinesinde boş RAM izlenmeli.
 - Sınır: çevrimdışı dosya kaynağı; gerçek RTSP, ağ kopması ve 24 saatlik/çok günlük davranış bu koşunun kapsamı dışında.
 
+## 6h. S9 gecikme ve S10 olay bütünlüğü — mevcut veriden analiz (2026-12-08, yeni koşu yok)
+
+Kaynak: S1 (`20261207T172426Z…_1cam`), S2 (`20261207T215547Z…_2cam`), S7 (`20261207T223412Z…_longrun_2cam`), S10 için
+ayrıca 07-B.2 ve S5 koşuları. Model yeniden çalıştırılmadı.
+
+**Yöntem ve sınırı.** Telemetri ham kare sürelerini saklamaz; her örnekte son **600 karelik** kayan pencerenin
+p50/p95/p99/max'ı vardır (~48 sn). `result.json`'daki `latency_ms_last_window` yalnız SON pencereyi gösterir — tüm
+koşuyu temsil etmez (S7'nin son penceresinde cam2 inference p99 = 121.6 ms idi). Bu yüzden her kameranın örnekleri,
+işlenen kare sayacı ≥ 600 ilerledikçe seçilerek **örtüşmeyen** pencerelere indirildi (S7: cam1 285, cam2 272 pencere).
+Tüm koşu yüzdeliği bu pencerelerden kesin sınırla değerlendirildi: X eşiğini aşan kare oranı, penceresinde max ≤ X ise
+0, p99 ≤ X < max ise ≤ %1, p95 ≤ X < p99 ise %1–5, p95 > X ise ≥ %5 alınarak alt/üst sınır toplanır. "p99 ≤ X" ancak üst
+sınır ≤ %1 ise **kanıtlı**, alt sınır > %1 ise **ihlal**, arada ise **belirsiz** sayılır.
+
+| S9 bileşeni (plan eşiği) | S1 1 kamera | S2 2 kamera | S7 2 kamera 4 saat |
+|---|---|---|---|
+| `inference_ms` p99 ≤ 100 | ✓ kanıtlı (pencere p99 en çok 41) | ✓ kanıtlı (en çok 54) | cam1 ✓ kanıtlı (aşan ≤ %0.81); **cam2 belirsiz** (aşan %0.08–1.26; pencere p99 medyan 52.7, %90'lık 96.4, en çok 152.7; 272 pencereden 23'ünde > 100) |
+| `frame_ms` p99 ≤ 250 | ✓ kanıtlı | ✓ kanıtlı | ✓ kanıtlı (aşan ≤ %0.41 / %0.38; pencere p99 en çok 204) |
+| `event_to_outbox_ms` p95 ≤ 30 | olay yok | ✓ cam2 p95 21.1, p99 27.4 (tek pencere, n=104) | ✓ cam2 261 pencerenin hepsinde p95 ≤ 19.4 → kanıtlı; p99 medyan 22.2, en çok 23.7 |
+| `delivery_live_ms` p95 ≤ 500 | — (< 100 örnek) | ✓ p95 en çok 27.6 ms | ✓ p95 en çok 31.0 ms (cam1) / 10.1 ms (cam2); p99 en çok 58.8 |
+| `delivery_replay_ms` (S4/S5) | — | — | **ölçülmedi** (aşağıda S10) |
+
+Yardımcı: outbox SQLite yazımı (`persist_ms`) p95 ≤ 2.6 ms, p99 ≤ 4.9 ms; tüm koşularda. cam1 (V1) videosu hiç
+ihlal olayı üretmedi (`event_to_outbox_ms` n = 0); olay gecikmesi yalnız cam2 (V2) ile ölçüldü.
+
+**Bulgu — S7'de ~15–20. dakikadan sonra kuyruk gecikmesi kalıcı olarak arttı.** `frame_ms` p99 (yarım saatlik
+medyan) ilk 30 dk ~72 ms (S1/S2 ile aynı: 66–69), sonra 4 saat boyunca **~105–120 ms**'de kaldı; p95 değişmedi (~48 ms),
+FPS ve lag etkilenmedi. Gözlemler:
+- Artış iki kamerada da aynı anda başladı ve sıçramalar çoğu kez eşzamanlı (ör. 140. dk 188 / 184 ms; 235. dk 163 /
+  166 ms) → süreç içi değil sistem düzeyi bir etki.
+- Ölçülen aşamaların p99 toplamı 110 ms'yi açıklamıyor (cam1: ön işleme p99 7 → ~33 ms; cam2: inference p99 ~47 →
+  ~55 ms; diğerleri değişmedi) → sürenin bir kısmı zamanlanmayan döngü adımlarında (ör. `tel.frame`, `tel.compact`).
+- Hemen öncesinde (~15. dk) iki işçinin USS'si ~1240 → ~680 MB düştü, RSS ~1360 MB'ta kaldı (özel sayfalar paylaşılan
+  sayılmaya başladı; Windows sayfa birleştirme / çalışma kümesi işlemleriyle uyumlu). Nedensellik **kanıtlanmadı**;
+  `Get-MMAgent` yönetici yetkisi istediği için sayfa birleştirme durumu okunamadı. WSL büyümesiyle ilgisi yok (o aralıkta
+  WSL küçüktü).
+- S1 ve S2 ~10 dk sürdüğünden bu evreye hiç ulaşmadı; kısa koşular kararlı durum kuyruk gecikmesini olduğundan iyi
+  gösteriyor.
+
+**S9 kararı: PASS (bir belirsizlikle).** `frame_ms`, olay→outbox ve canlı teslim eşikleri tüm koşularda kanıtlı.
+Tek açık: S7 cam2 `inference_ms` tüm koşu p99 ≤ 100 ms ne kanıtlanabildi ne çürütülebildi (%0.08–1.26 aşım aralığı) —
+ham örnek saklanmadığı için. Kesin karar için telemetriye kalıcı histogram (ör. sabit kovalı sayaç) eklenmeli.
+
+| S10 (plan: eksik 0, ölü 0, karantina 0) | Benzersiz olay | Tekrar | Rapor | Outbox durumları | Eksik |
+|---|---|---|---|---|---|
+| S1 1 kamera | 0 | 0 | 42 | delivered 42 | 0 |
+| 07-B.2 işçi yeniden başlatma | 0 | 0 | 19 | delivered 19 | 0 |
+| S5 (a) dedektör çökmesi | 0 | 0 | 17 | delivered 17 | 0 |
+| S5 (b) supervisor yeniden başlatma | 0 | 0 | 18 | delivered 18 | 0 |
+| S2 2 kamera | 104 | 0 | 68 | delivered 172 | 0 |
+| S7 2 kamera 4 saat | 2384 | 0 | 1556 | delivered 987 (+ saklama ile silinenler) | 0 |
+
+**S10 kararı: kararlı durumda PASS; çökme/yeniden başlatmada KANITLANMADI.**
+- Kararlı durum (S2, S7): ölü/karantina/bekleyen 0, tekrar 0, bozuk gövde 0, eksik 0.
+- **Kapsam açığı 1:** tüm tek kamera koşuları (07-B.2 ve S5 dahil) V1 ile yapıldı ve V1 hiç olay üretmez. Çökme ve
+  yeniden başlatma senaryolarında yalnız raporlar akmış; olay replay'i (`delivery_replay_ms`, `replayed`) gerçek
+  modelle hiç ölçülmedi. Kapatmak için: olay üreten kaynakla (V2) bir S4/S5 tekrarı.
+- **Kapsam açığı 2:** "eksik" yalnız outbox'ta hâlâ duran olay kimlikleriyle karşılaştırılır (S7'de 596 / 2384);
+  saklama süresinde silinen satırlar zaten teslim edilmiş olanlardır. Dedektörün ürettiği ama outbox'a hiç yazmadığı
+  olay bu yöntemle görülemez; telemetri `events_start/end` sayaçlarının sonuçla karşılaştırılması eklenmeli.
+
 ## 7. Sonuç tablosu
 
 | Bölüm | Durum |
@@ -326,6 +386,8 @@ venv'i (`missing_modules` boş). Oturumdan bağımsız (WMI ile ayrık) başlat�
 | 07-B.2 ana süreç / supervisor çökmesi (S5) | **PASS** — (a) yeni işçi 10.2 sn, supervisor değişmedi; (b) Job Object eski ağacı kapattı, yeni supervisor ile işçi 5.2 sn; her ikisinde VRAM ~1019 → 808 MiB, artık süreç 0 |
 | 07-B.3 S2 iki kamera (OFFLINE) | **PASS** — cam1 FPS 12.57 / cam2 11.97 (kendi beklentilerinin ~%100'ü), inference p95 31.3 / 32.7 ms, frame p95 52.1 / 53.5 ms, VRAM en çok 1184 MiB, olay eksik 0, artık süreç 0 (araç kontrol hatası düzeltildi, aynı veri yeniden puanlandı; sistem python'ı ile yapılan ilk deneme geçersiz) |
 | 07-B.3 S7 iki kamera 4 saat (OFFLINE) | **PASS** — 20/20; ilk saat sonrası USS +0.88 MB/saat, handle −3.4/saat, VRAM −0.27 MB/saat, lag eğimi ~0, yeniden başlatma yok; FPS 12.55 / 11.97, inference p95 26.8 / 28.1 ms; olay eksik 0; RAM en düşük 1207 MB (WSL kaynaklı, taban 1024) |
+| S9 P95/P99 gecikme (analiz) | **PASS, bir belirsizlik** — frame p99 ≤ 250, olay→outbox p95 ≤ 21 ms, canlı teslim p95 ≤ 31 ms kanıtlı; S7 cam2 inference p99 ≤ 100 belirsiz (%0.08–1.26 aşım); S7'de 15–20. dk sonra frame p99 ~72 → ~110 ms kalıcı artış (sistem düzeyi, neden açık) |
+| S10 outbox bütünlüğü (analiz) | **Kararlı durumda PASS** (eksik/ölü/karantina/tekrar 0; S7 2384 olay); **çökme/yeniden başlatmada kanıtlanmadı** — V1 olay üretmediği için replay hiç ölçülmedi |
 | 07-B.3 S3 dört kamera | NOT_RUN (≥ 7.4 GB boş RAM gerekir) |
 | FIFO/fresh gerçek RTSP | BLOCKED (RTSP kamera erişimi yok) |
 | Detection safety (E-01–E-04) | NOT_RUN |
