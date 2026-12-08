@@ -1,6 +1,6 @@
 # FAZ 07-B — Gerçek CUDA ve kamera kapasitesi doğrulaması
 
-Durum: **07-B.1 tek kamera OFFLINE CUDA = PASS** (§6c), **07-B.2 işçi GPU kurtarma = PASS** (§6d), **S5 ana süreç + supervisor çökmesi = PASS** (§6e), 2026-12-07; **S2 iki kamera = PASS** (§6f), 2026-12-08. İlk ön kontrol (2026-11-23) RAM nedeniyle BLOCKED idi. S3 (dört kamera) ve FIFO/fresh karşılaştırması **NOT_RUN**: kullanıcı onayı
+Durum: **07-B.1 tek kamera OFFLINE CUDA = PASS** (§6c), **07-B.2 işçi GPU kurtarma = PASS** (§6d), **S5 ana süreç + supervisor çökmesi = PASS** (§6e), 2026-12-07; **S2 iki kamera = PASS** (§6f), **S7 4 saat iki kamera uzun koşu = PASS** (§6g), 2026-12-08. İlk ön kontrol (2026-11-23) RAM nedeniyle BLOCKED idi. S3 (dört kamera) ve FIFO/fresh karşılaştırması **NOT_RUN**: kullanıcı onayı
 ve kaynak koşulu bekleniyor. §6c–§6e gerçek model (best.pt, RTX 3050) sonuçlarıdır; hiçbir senaryo sahte yük ile tamamlanmış gösterilmemiştir.
 
 Tarih: 2026-11-23 · Worktree `C:\Users\PC\Desktop\ppe-split-integration` · Dal `integration/faz-01` · HEAD `22fb4aa`
@@ -231,7 +231,7 @@ köke bağlanır). Her ikisi 1 kamera, 330 sn, 120. sn'de; kendi ön kontrolleri
 
 Gözlem: yeniden yüklemeden sonra cihaz belleği 60 sn boyunca küçük adımlarla arttı (~985 → 1011 MiB). Kabul sınırı
 içinde ve tek kamera taban koşusundaki kararlı düzeye (~1003–1007 MiB) denk; CUDA önbellek ısınması ile uyumlu. Kalıcı
-sızıntı yargısı için uzun süreli koşu (plan S7) gerekir — bu fazda NOT_RUN.
+sızıntı yargısı için uzun süreli koşu (plan S7) gerekir — sonradan koşuldu: §6g, PASS.
 (a) koşusunda başlangıç tabanı 940 MiB'ti (başka bir uygulamanın geçici GPU kullanımı); öldürme sonrası 809 MiB'e
 indi — dedektör belleğinin tamamı serbest kaldı.
 
@@ -277,6 +277,44 @@ için **geçersizdir**, performans verisi değildir. Neden, kayıtları saklayan
 yoksa süreç başlatmadan BLOCKED (`interpreter_missing_modules`) döner; test eklendi. Not: perfbench dedektör/supervisor
 çıktısını kaydetmiyor ve geçici çalışma klasörünü siliyor — teşhis için bu kayıtların saklanması ileride eklenmeli.
 
+## 6g. S7 — İki kamera 4 saat uzun koşu (2026-12-07/08, gerçek model)
+
+Komut `perfbench.py model --cams 2 --seconds 14400 --interval 5 --scenario longrun --execute`, yorumlayıcı dedektör
+venv'i (`missing_modules` boş). Oturumdan bağımsız (WMI ile ayrık) başlatıldı; koşu boyunca Windows boşta uykusu
+`SetThreadExecutionState` ile engellendi. Ön kontrol PASS (kullanılabilir 6540 MB ≥ 4224). Kaynaklar/ayarlar S2 ile aynı
+(V1 cam1 + V2 cam2, IMGSZ 640, stride 2, dosya döngüde). Süre 22:34Z → 02:34Z, `stop_reason=duration`. Çıktı
+`tools/reliability/output/20261207T223412Z_perfB2_model_longrun_2cam/` (Git dışı; 21.5 MB örnek, bozuk satır 0).
+
+**Karar: PASS — 20/20 kontrol.** Eğimler ilk saat (model yükleme/ısınma) dışarıda bırakılarak kalan 10 809 sn
+(~3 saat) üzerinden hesaplandı:
+
+| Uzun koşu ölçütü (plan S7) | Değer | Sınır |
+|---|---|---|
+| İşçi USS eğimi (süreç başına) | +0.24 / +0.88 MB/saat | ≤ 20 ✓ |
+| Tanıtıcı (handle) eğimi, ağaç toplamı | −3.4 /saat | ≤ 10 ✓ |
+| Cihaz belleği eğimi (cihaz geneli) | −0.27 MB/saat | ≤ 10 ✓ |
+| Lag eğimi (kamera örneği başına) | cam1 −0.004, cam2 0.000 sn/saat | ≤ 0.05 ✓ |
+| Ölçüm süreci RSS | en çok 77.7 MB, eğim +0.07 MB/saat | < 100, ≤ 5 ✓ |
+| İşçi yeniden başlatması | yok (kamera başına 1 `instance_id`) | 0 ✓ |
+
+| Kararlı durum (tüm koşu) | cam1 (V1) | cam2 (V2) | Plan eşiği |
+|---|---|---|---|
+| İşlenen FPS p50 | 12.55 (beklenen 12.5) | 11.97 (beklenen 11.99) | ≥ 0.98 × beklenen ✓ |
+| Lag p95 | −0.055 sn | −0.053 sn | ≤ 0.5 sn ✓ |
+| Inference p95 | 26.8 ms | 28.1 ms | ≤ 45 ✓ |
+| Kare süresi p95 | 50.4 ms | 45.3 ms | ≤ 80 ✓ |
+
+- Kaynak: cihaz belleği en yüksek 1261 MiB (sınır 3600); durdurmadan 10 ve 30 sn sonra 658 MiB (öncesi 655) — bellek
+  tamamen bırakıldı. Artık süreç 0 (görülen süreç ağacı 5).
+- Olay teslimi: 2384 benzersiz olay sahte ingest'e ulaştı, yinelenen 0, bozuk gövde 0, eksik 0; 1556 rapor, 349 977 kare
+  gönderimi; outbox'ta bekleyen/ölü/karantina 0.
+- **RAM payı dar kaldı:** sistem RAM'i en düşük **1207 MB** (koruyucu örneklemesi; perfmon örneklerinde 1388 MB,
+  01:16Z) — durdurma tabanı 1024 MB'a ~180 MB. Neden test dışı: koşu sırasında WSL2 (Ubuntu) VM'si ~2.3–2.8 GB'a büyüdü;
+  `wsl --shutdown` sonrasında VS Code'un açık WSL terminalleri VM'yi ~2 sn içinde yeniden başlattı. Dedektör süreçlerinin
+  kendi belleği bu aralıkta düz kaldı (USS eğimi yukarıda). Sonuç: 2 kamera bu 16 GB dizüstünde ancak WSL/Docker
+  kapalıyken güvenli payla çalışır; üretim makinesinde boş RAM izlenmeli.
+- Sınır: çevrimdışı dosya kaynağı; gerçek RTSP, ağ kopması ve 24 saatlik/çok günlük davranış bu koşunun kapsamı dışında.
+
 ## 7. Sonuç tablosu
 
 | Bölüm | Durum |
@@ -287,6 +325,7 @@ yoksa süreç başlatmadan BLOCKED (`interpreter_missing_modules`) döner; test 
 | 07-B.2 supervisor GPU recovery (işçi) | **PASS** — yeni işçi 12.3 sn, ana süreç değişmedi, VRAM 998 → 776 MiB bırakıldı, yeniden yüklemede büyüme yok, artık süreç 0 |
 | 07-B.2 ana süreç / supervisor çökmesi (S5) | **PASS** — (a) yeni işçi 10.2 sn, supervisor değişmedi; (b) Job Object eski ağacı kapattı, yeni supervisor ile işçi 5.2 sn; her ikisinde VRAM ~1019 → 808 MiB, artık süreç 0 |
 | 07-B.3 S2 iki kamera (OFFLINE) | **PASS** — cam1 FPS 12.57 / cam2 11.97 (kendi beklentilerinin ~%100'ü), inference p95 31.3 / 32.7 ms, frame p95 52.1 / 53.5 ms, VRAM en çok 1184 MiB, olay eksik 0, artık süreç 0 (araç kontrol hatası düzeltildi, aynı veri yeniden puanlandı; sistem python'ı ile yapılan ilk deneme geçersiz) |
+| 07-B.3 S7 iki kamera 4 saat (OFFLINE) | **PASS** — 20/20; ilk saat sonrası USS +0.88 MB/saat, handle −3.4/saat, VRAM −0.27 MB/saat, lag eğimi ~0, yeniden başlatma yok; FPS 12.55 / 11.97, inference p95 26.8 / 28.1 ms; olay eksik 0; RAM en düşük 1207 MB (WSL kaynaklı, taban 1024) |
 | 07-B.3 S3 dört kamera | NOT_RUN (≥ 7.4 GB boş RAM gerekir) |
 | FIFO/fresh gerçek RTSP | BLOCKED (RTSP kamera erişimi yok) |
 | Detection safety (E-01–E-04) | NOT_RUN |
