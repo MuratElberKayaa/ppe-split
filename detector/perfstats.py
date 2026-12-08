@@ -80,6 +80,73 @@ class Window:
         return s
 
 
+# FAZ 07-B: süreç ömrü boyunca birikimli gecikme histogramı. Kayan pencere (Window) yalnız son N kareyi gösterir;
+# tüm koşu yüzdeliği ham örnek saklamadan ancak sabit kovalı sayaçla bulunur. Plan eşikleri (30, 45, 80, 100, 250,
+# 500 ms) birer kova SINIRIDIR: "eşiği aşan oran" bu değerlerde kesindir, diğer yüzdelikler kova aralığı olarak verilir.
+HIST_EDGES_MS = (1, 2, 3, 5, 7.5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 60, 70, 80, 90, 100, 120, 150, 200, 250, 300,
+                 400, 500, 750, 1000, 2000, 5000)
+HIST_SCHEMA = "hist-v1"
+
+
+class LatencyHistogram:
+    """Kova i: edges[i-1] < v <= edges[i] (ilk kova v <= edges[0]); son kova (taşma) v > edges[-1]. Bellek sabit."""
+
+    def __init__(self, edges=HIST_EDGES_MS):
+        self.edges = tuple(edges)
+        self.counts = [0] * (len(self.edges) + 1)
+        self.n = 0
+        self.max = None
+
+    def add(self, v) -> None:
+        if v is None or isinstance(v, bool):
+            return
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(f):
+            return
+        lo, hi = 0, len(self.edges)                    # ilk f <= edge olan kova (bisect_left)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if self.edges[mid] < f:
+                lo = mid + 1
+            else:
+                hi = mid
+        self.counts[lo] += 1
+        self.n += 1
+        self.max = f if self.max is None or f > self.max else self.max
+
+    def to_dict(self) -> dict:
+        return {"schema": HIST_SCHEMA, "n": self.n, "counts": list(self.counts),
+                "max": round(self.max, 3) if self.max is not None else None}
+
+
+def hist_share_above(counts, x: float, edges=HIST_EDGES_MS):
+    """x'i AŞAN örnek oranı. x bir kova sınırıysa kesin; değilse x'i içeren kova 'aşan' sayılır (üst sınır)."""
+    n = sum(counts)
+    if not n:
+        return None
+    k = next((i for i, e in enumerate(edges) if e >= x), len(edges))   # x'in düştüğü kova
+    above = sum(counts[k + 1:]) + (0 if k < len(edges) and edges[k] == x else counts[k])
+    return above / n
+
+
+def hist_quantile_bounds(counts, p: float, edges=HIST_EDGES_MS, min_samples: dict | None = None):
+    """p. yüzdeliğin bulunduğu kovanın (alt, üst] sınırları; taşma kovasında üst None. Az örnekte None."""
+    n = sum(counts)
+    need = (MIN_SAMPLES if min_samples is None else min_samples).get(int(p), 1)
+    if n < max(1, need):
+        return None
+    rank = math.ceil(p / 100 * n)                      # en küçük k: ilk k örnek oranı >= p
+    cum = 0
+    for i, c in enumerate(counts):
+        cum += c
+        if cum >= rank:
+            return (edges[i - 1] if i > 0 else 0.0, edges[i] if i < len(edges) else None)
+    return None
+
+
 class RateWindow:
     """Kayan zaman penceresinde olay hızı (ör. işlenen kare/sn). Zaman damgaları monotonic saatten gelir.
 

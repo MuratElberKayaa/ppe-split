@@ -115,6 +115,37 @@ def test_model_checks_use_each_cameras_own_expected_fps():
     assert not fps["cam3_fps_p50"]["ok"] and fps["cam3_fps_p50"]["expected_basis"] == "cli_fps"   # telemetri yok -> 12.5
 
 
+def test_model_checks_prefer_run_histogram_and_add_s9_p99():
+    import perfstats
+    n = len(perfstats.HIST_EDGES_MS) + 1
+    e = perfstats.HIST_EDGES_MS
+
+    def counts(**at):                                              # {"kova_üst_sınırı": adet}
+        c = [0] * n
+        for k, v in at.items():
+            c[e.index(float(k.replace("_", ".")) if "_" in k else int(k))] += v
+        return c
+    run = {"inference_ms": {"n": 1000, "counts": counts(**{"20": 985, "150": 15}), "p95_le": 20, "p99_le": 150},
+           "frame_ms": {"n": 1000, "counts": counts(**{"50": 990, "200": 10}), "p95_le": 50, "p99_le": 50},
+           "event_to_outbox_ms": {"n": 10, "counts": counts(**{"20": 10}), "p95_le": None, "p99_le": None}}
+    last = {"inference_ms": {"p95": 99.0}, "frame_ms": {"p95": 99.0}}   # son pencere kötü: kullanılmamalı
+    res = {"cameras": ["cam1"], "summary": {"cameras": {"cam1": {"by_instance": {"i": {
+        "connected_samples": 10, "fps_window": {"p50": 12.5}, "expected_fps": 12.5, "lag_sec": {"p95": 0.0},
+        "latency_ms_last_window": last, "latency_ms_run": run}}}}},
+        "delivery": {"outbox_states": {}, "missing": 0, "bad_bodies": 0}, "gpu": {"max_device_mem_mb": 1, "tripped": False},
+        "leftover_processes": 0}
+    by = {c["check"]: c for c in perfbench.model_checks(res, _args())}
+    assert by["cam1_inference_ms_p95"]["basis"] == "run_histogram" and by["cam1_inference_ms_p95"]["ok"]
+    assert by["cam1_frame_ms_p95"]["ok"] and by["cam1_frame_ms_p95"]["share_above"] == pytest.approx(0.01)
+    assert not by["cam1_inference_ms_p99_run"]["ok"] and by["cam1_inference_ms_p99_run"]["share_above"] == 0.015
+    assert by["cam1_frame_ms_p99_run"]["ok"]                        # %1.0 aşım: p99 <= 250 hâlâ geçerli
+    assert "cam1_event_to_outbox_ms_p95_run" not in by              # 10 örnek < 20: kontrol uydurulmaz
+    del res["summary"]["cameras"]["cam1"]["by_instance"]["i"]["latency_ms_run"]       # eski telemetri
+    by = {c["check"]: c for c in perfbench.model_checks(res, _args())}
+    assert by["cam1_inference_ms_p95"]["basis"] == "last_window" and not by["cam1_inference_ms_p95"]["ok"]
+    assert "cam1_inference_ms_p99_run" not in by
+
+
 def test_interpreter_missing_modules_reports_absent_and_present():
     assert perfbench.interpreter_missing_modules(sys.executable, ("json", "no_such_mod_ppe_xyz")) == ["no_such_mod_ppe_xyz"]
     assert perfbench.interpreter_missing_modules(r"C:\no\such\python.exe", ("json",)) == ["json"]
@@ -249,6 +280,11 @@ def test_execute_path_end_to_end_with_fake_detector(monkeypatch, tmp_path):
     by = {c["check"]: c for c in r["checks"]}
     for k in ("cam1_fps_p50", "cam1_lag_p95_sec", "cam1_inference_ms_p95", "cam1_frame_ms_p95"):
         assert by[k]["value"] is not None, k                           # ölçüm gerçekten okunuyor (alan yolu doğru)
+    # telemetri -> sağlık dosyası -> perfmon örneği -> özet: tüm koşu histogramı uçtan uca taşınıyor
+    assert by["cam1_inference_ms_p95"]["basis"] == "run_histogram" and by["cam1_frame_ms_p95"]["basis"] == "run_histogram"
+    run = max(r["summary"]["cameras"]["cam1"]["by_instance"].values(),
+              key=lambda v: v.get("connected_samples") or 0)["latency_ms_run"]          # kontrollerin kullandığı örnek
+    assert run["inference_ms"]["n"] > 0 and run["inference_ms"]["share_above"]["100"] == 0.0   # sahte çıkarım ~10 ms
 
 
 # ---------------------------------------------------------------- S7 uzun süreli

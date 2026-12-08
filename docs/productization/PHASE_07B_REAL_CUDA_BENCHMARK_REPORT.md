@@ -357,6 +357,19 @@ FPS ve lag etkilenmedi. Gözlemler:
 Tek açık: S7 cam2 `inference_ms` tüm koşu p99 ≤ 100 ms ne kanıtlanabildi ne çürütülebildi (%0.08–1.26 aşım aralığı) —
 ham örnek saklanmadığı için. Kesin karar için telemetriye kalıcı histogram (ör. sabit kovalı sayaç) eklenmeli.
 
+→ **Eklendi (2026-12-08):** `perfstats.LatencyHistogram` — süreç ömrü boyunca birikimli, 31 sabit kova; plan
+eşikleri (30, 45, 80, 100, 250, 500 ms) kova sınırıdır, bu yüzden "eşiği aşan kare oranı" **kesin** hesaplanır
+(yüzdelik ise kova aralığı olarak verilir). Telemetri `frame_ms`, `inference_ms`, `preprocess_ms`,
+`event_to_outbox_ms` için bunu sağlık dosyasına yazar (`perf.latency_hist_ms`, kamera başına ~0.6 KB); perfmon şema
+ve kova sınırını doğrulayarak örneğe taşır; özet her süreç örneği için ilk (ısınma sonrası) ve son örneğin farkından
+`latency_ms_run` üretir (ısınma kareleri dışarıda). perfbench p95 kontrolleri artık tüm koşuyu kullanır
+(`basis: run_histogram`; histogram yoksa eski davranış `basis: last_window` olarak etiketlenir) ve S9 p99 kontrolleri
+(`*_inference_ms_p99_run` ≤ 100, `*_frame_ms_p99_run` ≤ 250, `*_event_to_outbox_ms_p95_run` ≤ 30) eklendi; yeterli
+örnek yoksa kontrol üretilmez. Mevcut S1/S2/S7 verisinde histogram yoktur — bu koşular yeniden puanlanamaz; kesin S9
+kararı bir sonraki gerçek koşuda alınır. Testler: dedektör 784 geçti (3 yeni dahil), `tools/reliability` 92 geçti, 1 atlandı.
+Dedektör paketindeki `test_outbox.py::test_cli_check_list_requeue_status` bu değişiklikten bağımsız olarak Windows
+konsol kod sayfası yüzünden düşüyor (`PYTHONUTF8=1` ile geçiyor; değişiklik öncesi kodla da aynı).
+
 | S10 (plan: eksik 0, ölü 0, karantina 0) | Benzersiz olay | Tekrar | Rapor | Outbox durumları | Eksik |
 |---|---|---|---|---|---|
 | S1 1 kamera | 0 | 0 | 42 | delivered 42 | 0 |

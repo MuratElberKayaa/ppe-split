@@ -685,9 +685,29 @@ def model_checks(res: dict, a) -> list:
         lag = (longest.get("lag_sec") or {}).get("p95")
         checks.append({"check": f"{cid}_lag_p95_sec", "value": lag, "max": lim[0], "ok": lag is not None and lag <= lim[0]})
         lat = longest.get("latency_ms_last_window") or {}
+        run = longest.get("latency_ms_run") or {}
         for name, mx in (("inference_ms", lim[1]), ("frame_ms", lim[2])):
-            v = (lat.get(name) or {}).get("p95")
-            checks.append({"check": f"{cid}_{name}_p95", "value": v, "max": mx, "ok": v is not None and v <= mx})
+            r = run.get(name) or {}
+            if (r.get("n") or 0) >= perfstats.MIN_SAMPLES[95]:
+                # tüm koşu (ısınma sonrası) histogramı: "p95 <= mx" <=> mx'i aşan oran <= %5 (mx kova sınırı: kesin)
+                share = perfstats.hist_share_above(r["counts"], mx)
+                checks.append({"check": f"{cid}_{name}_p95", "value": r.get("p95_le"), "value_kind": "bucket_upper_bound",
+                               "share_above": share, "max": mx, "basis": "run_histogram",
+                               "ok": share is not None and share <= 0.05})
+            else:                                          # eski telemetri (histogram yok): yalnız SON pencere
+                v = (lat.get(name) or {}).get("p95")
+                checks.append({"check": f"{cid}_{name}_p95", "value": v, "max": mx, "basis": "last_window",
+                               "ok": v is not None and v <= mx})
+        # S9 (plan §4): tüm koşu p99 — yalnız histogram varsa ve >= 100 örnekle (yoksa kontrol üretilmez)
+        for name, mx, p, frac in (("inference_ms", 100.0, 99, 0.01), ("frame_ms", 250.0, 99, 0.01),
+                                  ("event_to_outbox_ms", 30.0, 95, 0.05)):
+            r = run.get(name) or {}
+            if (r.get("n") or 0) >= perfstats.MIN_SAMPLES[p]:
+                share = perfstats.hist_share_above(r["counts"], mx)
+                checks.append({"check": f"{cid}_{name}_p{p}_run", "value": r.get(f"p{p}_le"),
+                               "value_kind": "bucket_upper_bound", "n": r["n"],
+                               "share_above": share, "max": mx, "basis": "run_histogram",
+                               "ok": share is not None and share <= frac})
     d = res["delivery"]
     checks.append({"check": "outbox_no_pending_dead_quarantined", "states": d["outbox_states"],
                    "ok": all(d["outbox_states"].get(k, 0) == 0 for k in ("pending", "dead", "quarantined"))})

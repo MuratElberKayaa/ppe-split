@@ -62,6 +62,54 @@ def test_missing_and_invalid_samples_are_ignored_not_zeroed():
     assert len(w) == 3 and w.total == 4 and w.summary()["window"] == 3
 
 
+def test_histogram_buckets_are_upper_inclusive_and_thresholds_exact():
+    h = ps.LatencyHistogram()
+    for v in (0.2, 1.0, 1.01, 45.0, 45.01, 100.0, 9999.0, None, float("nan"), True, "x"):
+        h.add(v)
+    e = ps.HIST_EDGES_MS
+    assert h.n == 7 and len(h.counts) == len(e) + 1 and h.max == 9999.0
+    assert h.counts[0] == 2 and h.counts[e.index(2)] == 1             # 1.0 ilk kovada (<= 1), 1.01 (1, 2] kovasında
+    assert h.counts[e.index(45)] == 1 and h.counts[e.index(50)] == 1 and h.counts[-1] == 1   # taşma kovası
+    assert ps.hist_share_above(h.counts, 45) == pytest.approx(3 / 7)   # 45.0 dahil değil: sınır kesin
+    assert ps.hist_share_above(h.counts, 100) == pytest.approx(1 / 7)
+    assert ps.hist_share_above(h.counts, 44) == pytest.approx(4 / 7)   # sınır değil: içeren kova 'aşan' (üst sınır)
+    assert ps.hist_share_above([0] * len(h.counts), 45) is None
+
+
+def test_histogram_quantile_bounds_contain_true_percentile_and_need_samples():
+    rng = np.random.default_rng(3)
+    xs = list(rng.gamma(4.0, 8.0, 5000))
+    h = ps.LatencyHistogram()
+    for v in xs:
+        h.add(v)
+    for q in (50, 95, 99):
+        lo, hi = ps.hist_quantile_bounds(h.counts, q)
+        assert lo < float(np.percentile(xs, q, method="inverted_cdf")) <= hi
+    few = ps.LatencyHistogram()
+    for v in range(99):
+        few.add(v)
+    assert ps.hist_quantile_bounds(few.counts, 99) is None and ps.hist_quantile_bounds(few.counts, 95) is not None
+    big = ps.LatencyHistogram()
+    for _ in range(200):
+        big.add(1e6)
+    assert ps.hist_quantile_bounds(big.counts, 99) == (5000, None)    # taşma: üst sınır yok (uydurulmaz)
+
+
+def test_telemetry_histogram_is_cumulative_beyond_window_and_exported():
+    t, c = tel(window=50)
+    for i in range(500):                                          # pencere 50; histogram 500'ün hepsini sayar
+        t.timings_add({"frame_ms": 30.0, "inference_ms": 15.0 if i < 495 else 300.0, "render_ms": 4.0})
+    t.frame(t=1.0, frame=IMG, persons=[], statuses={}, stage_ms={"preprocess_ms": 3.0})  # frame() yolu da sayılır
+    p = t.snapshot(resources=False)["perf"]
+    hist = p["latency_hist_ms"]
+    assert hist["edges_ms"] == list(ps.HIST_EDGES_MS) and set(hist) >= {"frame_ms", "inference_ms", "preprocess_ms"}
+    assert "render_ms" not in hist                                 # yalnız S9 aşamaları
+    assert hist["frame_ms"]["n"] == 500 and hist["preprocess_ms"]["n"] == 1 and hist["inference_ms"]["max"] == 300.0
+    assert ps.hist_share_above(hist["inference_ms"]["counts"], 100) == pytest.approx(5 / 500)
+    assert p["latency_ms"]["frame_ms"]["n"] == 50                   # pencere değişmedi
+    json.dumps(hist)                                               # sağlık dosyasına yazılabilir
+
+
 def test_windows_are_bounded_over_long_runs():
     t, c = tel(window=50)
     feed(t, c, 5000, 0.08)

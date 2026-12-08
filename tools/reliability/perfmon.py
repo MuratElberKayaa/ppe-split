@@ -334,6 +334,28 @@ def _summary(d) -> dict | None:
     return {k: num(d.get(k)) for k in ("n", "p50", "p95", "p99", "max")}
 
 
+HIST_STAGES = ("frame_ms", "inference_ms", "preprocess_ms", "event_to_outbox_ms")   # telemetry.CameraTelemetry ile aynı
+
+
+def _hist(d, n_buckets: int) -> dict | None:
+    """Birikimli histogram (beyaz liste): şema ve kova sayısı tutmalı, sayaçlar negatif olmayan tamsayı."""
+    if not isinstance(d, dict) or d.get("schema") != perfstats.HIST_SCHEMA:
+        return None
+    c = d.get("counts")
+    if not isinstance(c, list) or len(c) != n_buckets or \
+            not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in c):
+        return None
+    return {"counts": list(c), "max": num(d.get("max"))}
+
+
+def _hists(h) -> dict | None:
+    if not isinstance(h, dict) or [num(e) for e in (h.get("edges_ms") or [])] != list(perfstats.HIST_EDGES_MS):
+        return None                                      # farklı kova sınırı: karşılaştırılamaz -> alınmaz
+    n = len(perfstats.HIST_EDGES_MS) + 1
+    out = {k: _hist(h.get(k), n) for k in HIST_STAGES}
+    return {k: v for k, v in out.items() if v is not None} or None
+
+
 ACCOUNTING = ("source_frames_observed", "frames_decoded", "frames_retrieved", "stride_skips", "queue_overflow_drops",
               "stale_drops", "submitted_to_inference", "processed_ok", "decode_failures", "upstream_drops",
               "backpressure_sec")
@@ -368,6 +390,7 @@ def camera_from_health(h: dict, file_age_sec: float | None) -> dict | None:
             "queue": {"mode": code(q.get("mode")), "capacity": num(q.get("capacity")),
                       "depth": _summary(q.get("depth")), "depth_max": num(q.get("depth_max"))},
             "latency_ms": {k: _summary(lat.get(k)) for k in STAGES if isinstance(lat.get(k), dict)},
+            "latency_hist_ms": _hists(perf.get("latency_hist_ms")),
             "lag_sec": {"current": num(lag.get("current")), **(_summary(lag) or {}), "basis": code(lag.get("basis"))},
             "flags": [f for f in (h.get("flags") or []) if code(f)][:16] if isinstance(h.get("flags"), list) else [],
             # FAZ 07-A.1: kare muhasebesi + tazelik (beyaz liste; yalnız sayılar ve sabit sözlük)
@@ -733,13 +756,44 @@ def _cameras(use: list) -> dict:
                                      **_pcts(lagv, (50, 95)),
                                      "slope_per_hour": _slope_per_hour([m for m, c in pts if c in ok], lagv),
                                      "basis": (last.get("lag_sec") or {}).get("basis")},
-                         "latency_ms_last_window": last.get("latency_ms"), "queue": last.get("queue"),
+                         "latency_ms_last_window": last.get("latency_ms"),
+                         "latency_ms_run": run_latency(first.get("latency_hist_ms"), last.get("latency_hist_ms")),
+                         "queue": last.get("queue"),
                          "flags_seen": sorted({f for _, c in pts for f in (c.get("flags") or [])}),
                          "delivery_last": last.get("delivery"),
                          "accounting_last": last.get("accounting"), "freshness_last": last.get("freshness"),
                          "worker_rss_mb": _pcts([(c.get("resources") or {}).get("rss_mb") for _, c in pts])}
         out[cid] = {"instances": len(per), "restarts_observed": max(0, len(per) - 1), "by_instance": per}
     return out
+
+
+RUN_THRESHOLDS_MS = (30, 45, 80, 100, 250, 500)        # plan S2/S9 eşikleri; hepsi kova sınırı -> oran kesin
+
+
+def run_latency(h0, h1) -> dict | None:
+    """Tüm koşu gecikmesi: aynı süreç örneğinin ilk (ısınma sonrası) ve son birikimli histogram farkı. Isınma
+    içindeki kareler ilk örnekte zaten sayıldığından dışarıda kalır. Yüzdelik = kova aralığı (alt, üst]; eşik aşım
+    oranı kesin. Sayaç azalmışsa (beklenmez) None."""
+    if not isinstance(h1, dict):
+        return None
+    h0 = h0 if isinstance(h0, dict) else {}
+    out = {}
+    for k, v in h1.items():
+        c1 = v.get("counts") or []
+        c0 = (h0.get(k) or {}).get("counts") or [0] * len(c1)
+        if len(c0) != len(c1):
+            continue
+        d = [b - a for a, b in zip(c0, c1)]
+        if any(x < 0 for x in d):
+            continue
+        n = sum(d)
+        q = {p: perfstats.hist_quantile_bounds(d, p) for p in (50, 95, 99)}
+        out[k] = {"n": n, **{f"p{p}_bucket_ms": list(b) if b else None for p, b in q.items()},
+                  "p95_le": q[95][1] if q[95] else None, "p99_le": q[99][1] if q[99] else None,
+                  "share_above": {str(x): (round(s, 5) if (s := perfstats.hist_share_above(d, x)) is not None else None)
+                                  for x in RUN_THRESHOLDS_MS},
+                  "max_since_process_start": v.get("max"), "counts": d, "basis": "cumulative_histogram_delta"}
+    return out or None
 
 
 def _p05(vals):

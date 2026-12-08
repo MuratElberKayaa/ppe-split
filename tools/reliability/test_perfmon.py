@@ -304,6 +304,47 @@ def test_summary_excludes_stale_and_disconnected_samples_from_fps():
     assert inst["connected_samples"] == 6 and inst["fps_window"]["p50"] == 12.5
 
 
+def _hist_health(processed, slow, fast, edges=None, schema=None):
+    import perfstats
+    h = perfstats.LatencyHistogram()
+    for _ in range(fast):
+        h.add(20.0)
+    for _ in range(slow):
+        h.add(150.0)
+    d = h.to_dict()
+    if schema:
+        d["schema"] = schema
+    doc = _health(processed=processed)
+    doc["perf"]["latency_hist_ms"] = {"edges_ms": edges or list(perfstats.HIST_EDGES_MS), "inference_ms": d,
+                                      "evil_ms": d}
+    return doc
+
+
+def test_histogram_is_whitelisted_and_rejected_when_schema_or_edges_differ():
+    c = perfmon.camera_from_health(_hist_health(100, 1, 9), 1.0)
+    assert set(c["latency_hist_ms"]) == {"inference_ms"} and sum(c["latency_hist_ms"]["inference_ms"]["counts"]) == 10
+    assert perfmon.camera_from_health(_hist_health(100, 1, 9, edges=[1, 2, 3]), 1.0)["latency_hist_ms"] is None
+    assert perfmon.camera_from_health(_hist_health(100, 1, 9, schema="hist-v0"), 1.0)["latency_hist_ms"] is None
+    bad = _hist_health(100, 1, 9)
+    bad["perf"]["latency_hist_ms"]["inference_ms"]["counts"][0] = -1
+    assert perfmon.camera_from_health(bad, 1.0)["latency_hist_ms"] is None
+
+
+def test_run_latency_excludes_warmup_and_gives_exact_threshold_share():
+    import perfstats
+    # süreç başı: 50 yavaş kare (150 ms); sonra her örnekte +99 hızlı (20 ms), +1 yavaş -> sonrası tam %1 aşım
+    rows = [_sample(0, 0.0, {"cam1": perfmon.camera_from_health(_hist_health(100, 50, 0), 1.0)})]
+    for i in range(1, 11):
+        rows.append(_sample(i, 10.0 * i, {"cam1": perfmon.camera_from_health(_hist_health(100 + i, 50 + i, 99 * i), 1.0)}))
+    r = perfmon.summarize(rows, warmup_sec=5.0)["cameras"]["cam1"]["by_instance"]["a1b2c3d4e5f6"]["latency_ms_run"]
+    inf = r["inference_ms"]
+    # ilk kullanılan örnek (t=10) zaten 51 yavaş + 99 hızlı içerir: fark = 9 yavaş + 891 hızlı
+    assert inf["n"] == 900 and inf["share_above"]["100"] == pytest.approx(0.01)
+    assert inf["p99_le"] == 20 and inf["p50_bucket_ms"] == [15, 20] and inf["basis"] == "cumulative_histogram_delta"
+    raw = rows[-1]["cameras"]["cam1"]["latency_hist_ms"]["inference_ms"]["counts"]
+    assert perfstats.hist_share_above(raw, 100) > 0.05             # süreç başından birikimli: ısınma dahil -> yanlış
+
+
 def test_summary_slope_not_computed_for_short_windows():
     rows = [_sample(i, i * 2.0, {}) for i in range(20)]
     s = perfmon.summarize(rows)

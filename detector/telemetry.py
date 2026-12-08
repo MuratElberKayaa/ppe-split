@@ -181,6 +181,7 @@ class CameraTelemetry:
     """Tek kameranın ölçümleri. Üretici (run_once) thread'inden güncellenir; snapshot() başka thread'den okunabilir."""
     STAGES = ("frame_ms", "wait_ms", "preprocess_ms", "inference_ms", "postprocess_ms", "bytetrack_ms", "match_ms",
               "monitor_ms", "render_ms", "submit_ms", "source_wait_ms", "decision_ms", "event_to_outbox_ms")
+    HIST_STAGES = ("frame_ms", "inference_ms", "preprocess_ms", "event_to_outbox_ms")
     ACC_KEYS = ("source_frames_read", "stride_skips", "frames_decoded", "decode_failures", "queue_overflow", "stale",
                 "dequeued", "format_changes", "pts_valid", "pts_invalid", "pts_resets", "pts_gap_frames")
 
@@ -201,6 +202,8 @@ class CameraTelemetry:
         self.queue = {"mode": None, "capacity": None, "depth": deque(maxlen=window), "max": 0}
         self.last_frame_wall = None
         self.timings = {k: deque(maxlen=window) for k in self.STAGES}
+        # FAZ 07-B: süreç ömrü boyunca birikimli (pencere DEĞİL) — tüm koşu p95/p99 ve eşik aşım oranı için
+        self.hist = {k: perfstats.LatencyHistogram() for k in self.HIST_STAGES}
         self.lag = deque(maxlen=window)
         self.startup = deque(maxlen=100)                   # run başlangıcı -> ilk kare (kaynak açma + model hazırlığı)
         self.state, self.state_since, self.last_error = "starting", clock(), None
@@ -439,6 +442,8 @@ class CameraTelemetry:
             for k, v in stage_ms.items():
                 if k in self.timings and v is not None:
                     self.timings[k].append(float(v))
+                    if k in self.hist:
+                        self.hist[k].add(v)
             if self.run["first_mono"] is None:          # ilk kare: başlangıç süresi ayrı ölçülür
                 self.run["first_mono"], self.run["first_t"] = now, t
                 if self.run["started_mono"] is not None:
@@ -510,6 +515,8 @@ class CameraTelemetry:
             for k, v in stage_ms.items():
                 if k in self.timings and v is not None:
                     self.timings[k].append(float(v))
+                    if k in self.hist:
+                        self.hist[k].add(v)
 
     def _close_track(self, pid):
         tr = self.tracks.pop(pid)
@@ -616,6 +623,8 @@ class CameraTelemetry:
                       "depth": perfstats.summarize(q["depth"], (50, 95)), "depth_max": q["max"],
                       "depth_last": q["depth"][-1] if q["depth"] else None},
             "latency_ms": timings,
+            "latency_hist_ms": {"edges_ms": list(perfstats.HIST_EDGES_MS),
+                                **{k: h.to_dict() for k, h in self.hist.items()}},
             "lag_sec": {"current": round(lag[-1], 3) if lag else None, **perfstats.summarize(lag, (50, 95, 99)),
                         "basis": ("host_frame_age" if fresh_on else "file_timeline" if kind == "file"
                                   else "synthetic_timeline" if kind == "synthetic"
