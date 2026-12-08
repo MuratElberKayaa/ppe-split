@@ -63,6 +63,16 @@ def test_model_sources_reuse_v1_v2_and_only_local_files():
     assert all(p.parent == perfbench.DET / "videos" for p in paths)
 
 
+def test_model_sources_video_choice_for_events_and_rejects_unknown(tmp_path):
+    src = perfbench.model_sources(1, ("V2",))                          # V1 olay üretmez: replay için V2
+    assert Path(src[0].split("=", 1)[1]).name == perfbench.VIDEOS["V2"].name
+    env = perfbench.model_env({}, tmp_path, "http://127.0.0.1:9", _args(videos="V2"))
+    assert perfbench.VIDEOS["V2"].name in env["VIDEO_SOURCES"] and perfbench.VIDEOS["V1"].name not in env["VIDEO_SOURCES"]
+    for bad in (("V3",), (), ("rtsp://x",)):
+        with pytest.raises(ValueError):
+            perfbench.model_sources(1, bad)
+
+
 # ---------------------------------------------------------------- kapılar
 def test_blocked_preflight_never_starts_a_process(monkeypatch, tmp_path):
     monkeypatch.setattr(perfbench, "preflight", lambda *a, **k: {"decision": "BLOCKED", "checks": []})
@@ -152,6 +162,58 @@ def test_outbox_audit_reads_states_read_only(tmp_path):
     assert r["files"] == 1 and r["states"] == {"delivered": 1, "pending": 1, "dead": 1}
     assert r["event_ids"] == {"e1", "e2"}
     assert perfbench.outbox_audit(tmp_path / "yok")["files"] == 0
+
+
+def test_pending_events_snapshot_reads_wal_copy_without_touching_live_outbox(tmp_path):
+    d = tmp_path / "ob"
+    d.mkdir()
+    w = sqlite3.connect(d / "cam1.sqlite3")
+    w.execute("PRAGMA journal_mode=WAL")
+    w.execute("PRAGMA locking_mode=EXCLUSIVE")                         # dedektör gibi: canlı dosya başkasına kapalı
+    w.execute("CREATE TABLE outbox (state TEXT, kind TEXT, msg_id TEXT)")
+    w.executemany("INSERT INTO outbox VALUES (?,?,?)", [("pending", "event", "e1"), ("delivered", "event", "e2"),
+                                                       ("pending", "report", "r1"), ("pending", "event", "e3")])
+    w.commit()
+    w.close()                                                          # süreç öldü: WAL denetim noktasız kalabilir
+    before = sorted(p.name for p in d.iterdir())
+    assert perfbench.pending_events_snapshot(d) == {"e1", "e3"}
+    assert sorted(p.name for p in d.iterdir()) == before              # canlı klasöre dosya eklenmedi/silinmedi
+    assert perfbench.pending_events_snapshot(tmp_path / "yok") is None
+    (tmp_path / "bos").mkdir()
+    assert perfbench.pending_events_snapshot(tmp_path / "bos") is None  # okunacak outbox yok: kanıt yok
+
+
+def test_sink_outage_returns_503_and_counts_nothing():
+    import urllib.error
+    import urllib.request
+    sink = perfbench.Sink().start()
+    try:
+        def post(path, body):
+            req = urllib.request.Request(sink.url + path, data=json.dumps(body).encode(), method="POST",
+                                         headers={"Content-Type": "application/json"})
+            try:
+                return urllib.request.urlopen(req, timeout=5).status
+            except urllib.error.HTTPError as e:
+                return e.code
+        sink.outage.set()
+        assert post("/ingest/events", {"events": [{"event_id": "a"}]}) == 503
+        assert post("/ingest/report", {}) == 503
+        assert sink.events == set() and sink.reports == 0 and sink.rejected == 2 and sink.rejected_events == {"a"}
+        sink.outage.clear()
+        assert post("/ingest/events", {"events": [{"event_id": "a"}]}) == 200 and sink.events == {"a"}
+    finally:
+        sink.stop()
+
+
+def test_replay_eval_requires_pending_events_all_delivered_and_counter():
+    ok = {"pending_events_at_kill": 5, "not_delivered": 0, "old_alive_at_outage_end": 0, "replayed_total": 7}
+    assert all(c["ok"] for c in perfbench.replay_eval(ok))
+    for bad, key in (({"pending_events_at_kill": 0, "not_delivered": 0}, "replay_events_delivered"),   # sınanmadı
+                     ({"not_delivered": 1}, "replay_events_delivered"),
+                     ({"old_alive_at_outage_end": 1}, "replay_old_process_gone_before_outage_end"),
+                     ({"replayed_total": 0}, "replay_counted_by_new_instance")):
+        by = {c["check"]: c for c in perfbench.replay_eval(dict(ok, **bad))}
+        assert not by[key]["ok"], (bad, by[key])
 
 
 # ---------------------------------------------------------------- uçtan uca (sahte dedektör, model yok)
@@ -339,4 +401,30 @@ def test_s5_end_to_end_with_fake_detector(monkeypatch, tmp_path, scenario):
         else ["new_supervisor_started"]
     for k in keys:
         assert by[k]["ok"], (k, by[k], r["restart"])
+    assert r["leftover_processes"] == 0 and r["stop_reason"] == "duration"
+
+
+@pytest.mark.parametrize("scenario", ["worker_restart", "detector_crash", "supervisor_restart"])
+def test_replay_end_to_end_outage_before_kill_new_process_delivers(monkeypatch, tmp_path, scenario):
+    monkeypatch.setattr(perfbench, "preflight", _pass_preflight)
+    state = tmp_path / "state"
+    state.mkdir()
+    plan = perfbench.fake_plan(["cam1"], 36, fps=25.0, stride=2, infer_ms=10.0, jitter_ms=1.0, events_every=5,
+                               scenario="steady")
+    a = _args(execute=True, seconds=36, scenario=scenario, kill_at=10, outage_before=5,
+              entry=perfbench.DET / "tests" / "fake_detector.py", supervisor_min_mb=0, gpu_probe=lambda: 123,
+              after_scale=0.0,
+              extra_env={"FAKE_PLAN": json.dumps([plan]), "FAKE_STATE_DIR": str(state), "FAKE_MAX_LIFETIME": "120",
+                         "CAMERA_RECOVERY_MIN_AVAILABLE_MB": "0", "CAMERA_RECOVERY_BACKOFF_BASE_SEC": "0.5",
+                         "CAMERA_RECOVERY_BACKOFF_MAX_SEC": "1", "CAMERA_RECOVERY_BACKOFF_JITTER": "0"})
+    out = tmp_path / "out"
+    out.mkdir()
+    r = perfbench.run_model(a, out)
+    by = {c["check"]: c for c in r["checks"]}
+    for k in ("replay_pending_events_at_kill", "replay_old_process_gone_before_outage_end", "replay_events_delivered",
+              "replay_counted_by_new_instance"):
+        assert by[k]["ok"], (k, by[k], r["replay"])
+    rp = r["replay"]
+    assert rp["outage_started_at_sec"] < rp["killed_at_sec"] <= rp["outage_ended_at_sec"]
+    assert rp["sink_rejected_requests"] > 0 and r["delivery"]["missing"] == 0 and rp["outbox_snapshot_read"]
     assert r["leftover_processes"] == 0 and r["stop_reason"] == "duration"

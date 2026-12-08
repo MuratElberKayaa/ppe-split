@@ -1,6 +1,6 @@
 # FAZ 07-B — Gerçek CUDA ve kamera kapasitesi doğrulaması
 
-Durum: **07-B.1 tek kamera OFFLINE CUDA = PASS** (§6c), **07-B.2 işçi GPU kurtarma = PASS** (§6d), **S5 ana süreç + supervisor çökmesi = PASS** (§6e), 2026-12-07; **S2 iki kamera = PASS** (§6f), **S7 4 saat iki kamera uzun koşu = PASS** (§6g), **S9/S10 analizi** (§6h: S9 PASS bir belirsizlikle; S10 kararlı durumda PASS, replay kanıtlanmadı), 2026-12-08. İlk ön kontrol (2026-11-23) RAM nedeniyle BLOCKED idi. S3 (dört kamera) ve FIFO/fresh karşılaştırması **NOT_RUN**: kullanıcı onayı
+Durum: **07-B.1 tek kamera OFFLINE CUDA = PASS** (§6c), **07-B.2 işçi GPU kurtarma = PASS** (§6d), **S5 ana süreç + supervisor çökmesi = PASS** (§6e), 2026-12-07; **S2 iki kamera = PASS** (§6f), **S7 4 saat iki kamera uzun koşu = PASS** (§6g), **S9/S10 analizi** (§6h: S9 PASS bir belirsizlikle), **S4/S5 replay = PASS** (§6i: V2 + dashboard kesintisi; S10 PASS), 2026-12-08. İlk ön kontrol (2026-11-23) RAM nedeniyle BLOCKED idi. S3 (dört kamera) ve FIFO/fresh karşılaştırması **NOT_RUN**: kullanıcı onayı
 ve kaynak koşulu bekleniyor. §6c–§6e gerçek model (best.pt, RTX 3050) sonuçlarıdır; hiçbir senaryo sahte yük ile tamamlanmış gösterilmemiştir.
 
 Tarih: 2026-11-23 · Worktree `C:\Users\PC\Desktop\ppe-split-integration` · Dal `integration/faz-01` · HEAD `22fb4aa`
@@ -375,6 +375,52 @@ ham örnek saklanmadığı için. Kesin karar için telemetriye kalıcı histogr
   saklama süresinde silinen satırlar zaten teslim edilmiş olanlardır. Dedektörün ürettiği ama outbox'a hiç yazmadığı
   olay bu yöntemle görülemez; telemetri `events_start/end` sayaçlarının sonuçla karşılaştırılması eklenmeli.
 
+→ Kapsam açığı 1, §6i'deki V2 + dashboard kesintili tekrarla kapatıldı.
+
+## 6i. S4/S5 replay — V2 ile çökme/yeniden başlatma + dashboard kesintisi (2026-12-08, gerçek model)
+
+**Araç değişikliği (perfbench):** `--videos` (tek kamerada V2 seçilebilir; V1 olay üretmez) ve `--outage-before SEC`:
+öldürmeden SEC saniye önce sahte ingest her isteğe 503 döner, olaylar outbox'ta `pending` birikir; eski süreçler
+öldükten SONRA kesinti biter — böylece bekleyen olayları ancak **yeni süreç** teslim edebilir. Kanıt: eski süreç
+öldükten sonra outbox dosyası (+WAL) geçici klasöre kopyalanıp kopyadaki `pending` olay kimlikleri okunur (canlı dosya
+açılmaz: dedektör SQLite'ı özel kilitle tutar) ∪ kesintide 503 alan olay kimlikleri. Yeni kontroller:
+`replay_pending_events_at_kill` (> 0, yoksa replay sınanmamış sayılır), `replay_old_process_gone_before_outage_end`,
+`replay_events_delivered` (öldürme anında bekleyen her olay sahte ingest'e ulaştı), `replay_counted_by_new_instance`
+(yeni örneğin `replayed` sayacı > 0). Testler: sahte dedektörle üç senaryonun uçtan uca replay testi, WAL kopyası
+okuma, 503 kesintisi; `tools/reliability` 89 geçti, 1 atlandı.
+
+Komut (her senaryo): `perfbench.py model --cams 1 --videos V2 --seconds 240 --scenario <s> --kill-at 120
+--outage-before 60 --execute`, dedektör venv'i. Kesinti 60. → 120. sn. Çıktılar
+`tools/reliability/output/20261208T1259…_worker_restart_1cam`, `…T1304…_detector_crash_1cam`,
+`…T1308…_supervisor_restart_1cam` (Git dışı); günlük `output/replay_v2_20261208_run2.log`.
+
+| Ölçülen | İşçi yeniden başlatma | Dedektör ana süreci çökmesi | Supervisor yeniden başlatma |
+|---|---|---|---|
+| Karar | **PASS** (19/19) | **PASS** (20/20) | **PASS** (19/19) |
+| Öldürme anında bekleyen olay | 9 | 12 | 10 |
+| …bunlardan teslim edilmeyen | **0** | **0** | **0** |
+| Yeni örneğin `replayed` sayacı (olay + rapor satırı) | 12 | 14 | 12 |
+| Replay gecikmesi (oluşturma → teslim) p50 / en çok | 45.0 / 71.5 sn | 40.6 / 72.1 sn | 50.2 / 74.8 sn |
+| Koşu toplamı: benzersiz olay / tekrar / eksik | 34 / 0 / 0 | 34 / 0 / 0 | 33 / 0 / 0 |
+| Outbox sonu | delivered 43, ölü/karantina/bekleyen 0 | delivered 42, 0 | delivered 41, 0 |
+| Toparlanma | yeni işçi 13.0 sn | 10.3 sn | 14.9 sn |
+| VRAM tabanı → öldürmeden ≤ 10 sn sonra | 940 → 939 MiB | 947 → 935 MiB | 934 → 930 MiB |
+| Artık süreç / RAM en düşük | 0 / 2196 MB | 0 / 2263 MB | 0 / 2421 MB |
+
+Replay gecikmesi, kesinti (60 sn) + toparlanma süresinden oluşur; teslim hızının değil kesinti uzunluğunun ölçüsüdür
+(p95 için örnek < 100: "yetersiz örnek").
+
+**İlk tur (geçersiz kanıt, dürüstlük):** aynı gün ilk tur (`replay_v2_20261208.log`) kanıtı yalnız 503 alan istek
+gövdelerinden topluyordu. Outbox satırları sırayla gönderir; işçi senaryosunda kuyruk başında bir **rapor** olduğu için
+kesinti boyunca yalnız o rapor 503 aldı, olay kimlikleri hiç görülmedi → `replay_pending_events_at_kill = 0`, FAIL
+(o koşuda da yeni süreç 13 satır replay etti, 33 olay eksiksiz ulaştı — hata dedektörde değil kanıt yönteminde). İlk
+denemedeki canlı outbox okuması da boş dönmüştü (özel kilit). Düzeltme: yukarıdaki kopya okuma; üç senaryo aynı araç
+sürümüyle yeniden koşuldu (ikinci tur, tablo).
+
+**S10 kararı (güncel): PASS** — kararlı durumda (S2, S7) ve işçi / ana süreç / supervisor çöküşünde, dashboard
+kesintisiyle birlikte, outbox'ta bekleyen her olay yeni süreçle eksiksiz ve tekrarsız teslim edildi. Açık kalan: olay
+üretilip outbox'a hiç yazılmadan (bellekte) kaybolan olay bu yöntemle görülemez (telemetri sayaç karşılaştırması).
+
 ## 7. Sonuç tablosu
 
 | Bölüm | Durum |
@@ -387,7 +433,7 @@ ham örnek saklanmadığı için. Kesin karar için telemetriye kalıcı histogr
 | 07-B.3 S2 iki kamera (OFFLINE) | **PASS** — cam1 FPS 12.57 / cam2 11.97 (kendi beklentilerinin ~%100'ü), inference p95 31.3 / 32.7 ms, frame p95 52.1 / 53.5 ms, VRAM en çok 1184 MiB, olay eksik 0, artık süreç 0 (araç kontrol hatası düzeltildi, aynı veri yeniden puanlandı; sistem python'ı ile yapılan ilk deneme geçersiz) |
 | 07-B.3 S7 iki kamera 4 saat (OFFLINE) | **PASS** — 20/20; ilk saat sonrası USS +0.88 MB/saat, handle −3.4/saat, VRAM −0.27 MB/saat, lag eğimi ~0, yeniden başlatma yok; FPS 12.55 / 11.97, inference p95 26.8 / 28.1 ms; olay eksik 0; RAM en düşük 1207 MB (WSL kaynaklı, taban 1024) |
 | S9 P95/P99 gecikme (analiz) | **PASS, bir belirsizlik** — frame p99 ≤ 250, olay→outbox p95 ≤ 21 ms, canlı teslim p95 ≤ 31 ms kanıtlı; S7 cam2 inference p99 ≤ 100 belirsiz (%0.08–1.26 aşım); S7'de 15–20. dk sonra frame p99 ~72 → ~110 ms kalıcı artış (sistem düzeyi, neden açık) |
-| S10 outbox bütünlüğü (analiz) | **Kararlı durumda PASS** (eksik/ölü/karantina/tekrar 0; S7 2384 olay); **çökme/yeniden başlatmada kanıtlanmadı** — V1 olay üretmediği için replay hiç ölçülmedi |
+| S10 outbox bütünlüğü | **PASS** — kararlı durumda eksik/ölü/karantina/tekrar 0 (S7 2384 olay); S4/S5 replay (§6i, V2 + 60 sn dashboard kesintisi): işçi / ana süreç / supervisor öldürmede bekleyen 9 / 12 / 10 olayın tamamı yeni süreçle teslim, tekrar 0. Açık: outbox'a hiç yazılmamış olay görülemez |
 | 07-B.3 S3 dört kamera | NOT_RUN (≥ 7.4 GB boş RAM gerekir) |
 | FIFO/fresh gerçek RTSP | BLOCKED (RTSP kamera erişimi yok) |
 | Detection safety (E-01–E-04) | NOT_RUN |

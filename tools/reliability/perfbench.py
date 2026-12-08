@@ -144,11 +144,13 @@ class RamGuard(threading.Thread):
 
 # ---------------------------------------------------------------- sahte dashboard (yalnız yerel)
 class Sink:
-    """127.0.0.1 üzerinde /ingest/* kabul eden sayaç. Gövde saklanmaz; yalnız event_id kümeleri ve sayılar."""
+    """127.0.0.1 üzerinde /ingest/* kabul eden sayaç. Gövde saklanmaz; yalnız event_id kümeleri ve sayılar.
+    `outage` kuruluyken (dashboard kesintisi benzetimi) her istek gövdesi okunur ve 503 döner, hiçbir şey sayılmaz."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.events, self.dupes, self.reports, self.frames, self.bad = set(), 0, 0, 0, 0
+        self.outage, self.rejected, self.rejected_events = threading.Event(), 0, set()
         sink = self
 
         class H(BaseHTTPRequestHandler):
@@ -161,6 +163,21 @@ class Sink:
             def do_POST(self):                             # noqa: N802
                 n = int(self.headers.get("Content-Length") or 0)
                 body = self.rfile.read(n) if n else b""
+                if sink.outage.is_set():
+                    ids = []
+                    if self.path == "/ingest/events":
+                        try:
+                            ids = [e.get("event_id") for e in json.loads(body.decode("utf-8")).get("events") or []]
+                        except (ValueError, AttributeError):
+                            pass
+                    with sink.lock:
+                        sink.rejected += 1
+                        sink.rejected_events.update(i for i in ids if i)
+                    self.send_response(503)
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                    return
                 if self.path == "/ingest/events":
                     try:
                         evs = json.loads(body.decode("utf-8")).get("events") or []
@@ -535,17 +552,29 @@ SCRUB_PREFIX = ("SOURCE_", "YOUTUBE_", "CAMERA_CRED_", "FAKE_")
 GPU_LIMIT_MB = 3600                       # 4 GB kartta kritik seviye (plan §6); aşılırsa koşu durur
 
 
-def model_sources(cams: int) -> list:
-    """camN -> V1/V2 dönüşümlü (3. ve 4. kamera aynı videoları TEKRAR kullanır; bağımsız içerik değildir)."""
-    vids = [VIDEOS["V1"], VIDEOS["V2"]]
-    return [f"[cam{i + 1}]cam{i + 1}={vids[i % 2]}" for i in range(cams)]
+MODEL_VIDEOS = ("V1", "V2")
+
+
+def model_sources(cams: int, videos=MODEL_VIDEOS) -> list:
+    """camN -> verilen videolar dönüşümlü (varsayılan V1/V2; 3. ve 4. kamera aynı videoları TEKRAR kullanır).
+    V1 hiç ihlal olayı üretmez: olay/replay ölçülecekse tek kamerada V2 seçilmelidir (--videos V2)."""
+    bad = [v for v in videos if v not in MODEL_VIDEOS]
+    if bad or not videos:
+        raise ValueError(f"model videoları yalnız {MODEL_VIDEOS}: {bad or 'boş'}")
+    vids = [VIDEOS[v] for v in videos]
+    return [f"[cam{i + 1}]cam{i + 1}={vids[i % len(vids)]}" for i in range(cams)]
+
+
+def _videos(a) -> tuple:
+    v = getattr(a, "videos", None) or MODEL_VIDEOS
+    return tuple(x.strip() for x in v.split(",")) if isinstance(v, str) else tuple(v)
 
 
 def model_env(base: dict, tmp: Path, sink_url: str, a) -> dict:
     """Gerçek dedektör ortamı. Üretim .env okunmaz; kamera/kimlik/DB anahtarları silinir; ayarlar AÇIKÇA yazılır."""
     env = {k: v for k, v in base.items()
            if k.upper() not in SCRUB_EXACT and not k.upper().startswith(SCRUB_PREFIX)}
-    env.update(DETECTOR_ENV_FILE="none", VIDEO_SOURCES=",".join(model_sources(a.cams)), DASHBOARD_URL=sink_url,
+    env.update(DETECTOR_ENV_FILE="none", VIDEO_SOURCES=",".join(model_sources(a.cams, _videos(a))), DASHBOARD_URL=sink_url,
                INGEST_TOKEN="perfbench-local-sink", OUTBOX_DIR=str(tmp / "outbox"),
                PPE_CAMERA_LOCK_DIR=str(tmp / "camlocks"), DETECTOR_INSTANCE_LOCK="0",
                MODEL_PATH=str(MODEL), DEVICE=str(a.device), IMGSZ=str(int(a.imgsz)), CONF="0.25",
@@ -589,6 +618,31 @@ class GpuGuard(threading.Thread):
 
     def stop(self):
         self._halt.set()
+
+
+def pending_events_snapshot(outbox_dir: Path) -> set | None:
+    """Eski süreç öldükten sonra outbox'taki 'pending' olay kimlikleri. Canlı dosya açılmaz (dedektör SQLite'ı özel
+    kilitle tutar; yeni süreçle yarışmamak için): ana dosya + WAL geçici klasöre kopyalanır, kopya okunur.
+    Okunamazsa None (kanıt yok sayılır, uydurulmaz)."""
+    if not outbox_dir.is_dir():
+        return None
+    found, ok = set(), False
+    with tempfile.TemporaryDirectory(prefix="obsnap-") as td:
+        for f in sorted(outbox_dir.glob("*.sqlite3")):
+            try:
+                for src in (f, f.with_name(f.name + "-wal")):
+                    if src.exists():
+                        shutil.copy2(src, Path(td) / src.name)
+                db = sqlite3.connect(str(Path(td) / f.name), timeout=1)
+                try:
+                    found |= {r[0] for r in db.execute(
+                        "SELECT msg_id FROM outbox WHERE kind = 'event' AND state = 'pending'")}
+                    ok = True
+                finally:
+                    db.close()
+            except (OSError, sqlite3.Error):
+                continue
+    return found if ok else None
 
 
 def outbox_audit(outbox_dir: Path) -> dict:
@@ -811,6 +865,43 @@ def crash_eval(rs: dict, base_gpu, tol_mb: float = 50.0, recover_max_sec: float 
     return checks
 
 
+def replay_info(rs: dict, sink, summ: dict) -> dict:
+    """S4/S5 replay kanıtı: öldürme anında outbox'ta 'pending' duran olay kimlikleri, koşu sonunda sahte ingest'e
+    ulaşmış olmalı. Yeni süreç örneğinin 'replayed' sayacı ve delivery_replay_ms telemetriden (bilgi + kontrol)."""
+    pend = set(rs.get("pending_events_at_kill") or [])
+    by_inst, per_cam = {}, {}
+    for cid, cam in ((summ or {}).get("cameras") or {}).items():
+        for iid, inst in (cam.get("by_instance") or {}).items():
+            dl = inst.get("delivery_last") or {}
+            by_inst[f"{cid}/{iid}"] = {"replayed": dl.get("replayed"),
+                                       "delivery_replay_ms": (dl.get("latency_ms") or {}).get("delivery_replay_ms")}
+            # teslim durumu kamera başına TEK dosyadan okunur: örnekler aynı sayacı görebilir -> kamera başına en büyük
+            per_cam[cid] = max(per_cam.get(cid, 0), dl.get("replayed") or 0)
+    return {"outage_started_at_sec": rs.get("outage_started_at_sec"), "killed_at_sec": rs.get("killed_at_sec"),
+            "outage_ended_at_sec": rs.get("outage_ended_at_sec"), "old_alive_at_outage_end": rs.get("old_alive_at_outage_end"),
+            "pending_events_at_kill": len(pend), "not_delivered": len(pend - sink.events),
+            "sink_rejected_requests": sink.rejected, "by_instance": by_inst,
+            "rejected_events_at_kill": len(rs.get("rejected_events_at_kill") or []),
+            "outbox_snapshot_read": rs.get("outbox_snapshot_read"),
+            "replayed_total": sum(per_cam.values()),
+            "basis": "pending_events_at_kill = eski süreç öldükten sonra outbox kopyasındaki 'pending' olaylar "
+                     "∪ kesintide 503 alan olay kimlikleri"}
+
+
+def replay_eval(info: dict) -> list:
+    n = info.get("pending_events_at_kill") or 0
+    return [
+        {"check": "replay_pending_events_at_kill", "value": n, "ok": n > 0,
+         "note": "0 ise replay sınanmadı (kesintide olay üretilmedi: V2 seçin / kesinti süresini uzatın)"},
+        {"check": "replay_old_process_gone_before_outage_end", "value": info.get("old_alive_at_outage_end"),
+         "ok": info.get("old_alive_at_outage_end") == 0},
+        {"check": "replay_events_delivered", "pending_at_kill": n, "not_delivered": info.get("not_delivered"),
+         "ok": n > 0 and info.get("not_delivered") == 0},
+        {"check": "replay_counted_by_new_instance", "value": info.get("replayed_total"),
+         "ok": (info.get("replayed_total") or 0) > 0},
+    ]
+
+
 def _alive(pids) -> int:
     n = 0
     for pid in pids:
@@ -857,10 +948,11 @@ def run_model(a, out: Path) -> dict:
     settings = {"device": str(getattr(a, "device", "0")), "imgsz": int(getattr(a, "imgsz", 640)), "conf": 0.25,
                 "tracker": "bytetrack.yaml", "vid_stride": int(getattr(a, "stride", 2)),
                 "stream_width": int(getattr(a, "stream_width", 640)), "buffer": 1, "live_frame_policy": "fifo",
-                "imgsz_explicit": True}
+                "imgsz_explicit": True, "videos": list(_videos(a)),
+                "outage_before_sec": float(getattr(a, "outage_before", 0) or 0)}
     res = {"profile": "B2-model-offline", "label": "OFFLINE CUDA BENCHMARK", "cameras": cams,
            "seconds": getattr(a, "seconds", None), "preflight": pf, "model": model, "settings": settings,
-           "sources": {c: Path(src.split("=", 1)[1]).name for c, src in zip(cams, model_sources(a.cams))},
+           "sources": {c: Path(src.split("=", 1)[1]).name for c, src in zip(cams, model_sources(a.cams, _videos(a)))},
            "claim": "çevrimdışı dosya kaynağı; gerçek RTSP performansı DEĞİL; uçtan uca çekim->alarm gecikmesi ölçülmez",
            "plan": "PHASE_07B_CUDA_BENCHMARK_PLAN.md"}
     if pf["decision"] != "PASS":
@@ -906,6 +998,7 @@ def run_model(a, out: Path) -> dict:
     rs = ({"scenario": scenario, "gpu_timeline": []}
           if scenario in ("worker_restart", "detector_crash", "supervisor_restart") else None)
     probe = getattr(a, "gpu_probe", None) or _gpu_used_mb
+    outage_before = float(getattr(a, "outage_before", 0) or 0) if rs is not None else 0.0
     last_gpu = -1.0
     try:
         while time.monotonic() - t_start < a.seconds:
@@ -914,7 +1007,16 @@ def run_model(a, out: Path) -> dict:
                 if el - last_gpu >= 1.0:
                     last_gpu = el
                     rs["gpu_timeline"].append((round(el, 1), probe()))
+                if (outage_before and "outage_started_at_sec" not in rs and "killed_at_sec" not in rs
+                        and el >= kill_at - outage_before):
+                    sink.outage.set()                      # dashboard kesintisi: olaylar outbox'ta 'pending' birikir
+                    rs["outage_started_at_sec"] = round(el, 1)
                 if "killed_at_sec" not in rs and el >= kill_at:
+                    if sink.outage.is_set():
+                        # öldürmeden hemen önce: eski sürecin kesintide gönderip 503 aldığı olaylar = outbox'ta
+                        # 'pending' (teslim edilmemiş) olaylar. Outbox canlıyken okunamaz (SQLite özel kilit).
+                        with sink.lock:
+                            rs["rejected_events_at_kill"] = sorted(sink.rejected_events)
                     roles = _tree_roles(sup)
                     workers, mains = roles.get("camera_worker", []), roles.get("detector_main", [])
                     rs.update(killed_at_sec=round(el, 1), main_before=sorted(mains),
@@ -969,6 +1071,22 @@ def run_model(a, out: Path) -> dict:
                         rs["sup_after"] = sup
                     elif role != "supervisor" and rs.get("killed_pid"):
                         rs["old_check_at"] = el + 10
+                    if sink.outage.is_set():
+                        # eski süreçler ölmeden kesinti bitmez: bekleyen olayları YENİ süreç teslim etmeli (replay)
+                        doomed = ([rs.get("killed_pid")] if role == "camera_worker"
+                                  else list(rs.get("workers_before") or []) + [rs.get("killed_pid")])
+                        t_old = time.monotonic()
+                        while _alive([x for x in doomed if x]) and time.monotonic() - t_old < 10:
+                            time.sleep(0.2)
+                        # 503 alan gövdeler yalnız kuyruk başını gösterir (başta rapor varsa olay görünmez): tam küme
+                        # eski süreç öldükten sonra outbox kopyasından okunur
+                        snap = pending_events_snapshot(tmp / "outbox")
+                        rs["outbox_snapshot_read"] = snap is not None
+                        rs["pending_events_at_kill"] = sorted(set(rs.get("rejected_events_at_kill") or [])
+                                                              | (snap or set()))
+                        sink.outage.clear()
+                        rs["outage_ended_at_sec"] = round(time.monotonic() - t_start, 1)
+                        rs["old_alive_at_outage_end"] = _alive([x for x in doomed if x])
                 elif rs.get("killed_pid") and rs.get("restart_sec") is None:
                     new = [w for w in _tree_roles(sup).get("camera_worker", [])
                            if w not in (rs.get("workers_before") or [])]
@@ -1035,6 +1153,9 @@ def run_model(a, out: Path) -> dict:
         res["restart"] = rs
         res["checks"] += (restart_eval(rs, gpu_before) if scenario == "worker_restart"
                           else crash_eval(rs, gpu_before))
+    if rs is not None and rs.get("outage_started_at_sec") is not None:
+        res["replay"] = replay_info(rs, sink, summ)
+        res["checks"] += replay_eval(res["replay"])
     if scenario == "longrun":
         res["longrun"] = {"settle_sec": getattr(a, "settle", 3600.0), "limits": LONGRUN_LIMITS}
         res["checks"] += longrun_eval(rows, settle_sec=getattr(a, "settle", 3600.0))
@@ -1109,6 +1230,10 @@ def main(argv=None) -> int:
                                           "longrun"), default="steady")
     m.add_argument("--kill-at", type=float, default=None, help="worker_restart: işçinin öldürüleceği sn (varsayılan yarı)")
     m.add_argument("--settle", type=float, default=3600.0, help="longrun: eğimden önce dışlanan oturma süresi (sn)")
+    m.add_argument("--videos", default="V1,V2", help="kameralara dönüşümlü videolar (V1 olay üretmez; replay için V2)")
+    m.add_argument("--outage-before", type=float, default=0.0,
+                   help="öldürme senaryolarında: öldürmeden bu kadar sn önce sahte ingest 503 döner, öldürmeden sonra "
+                        "düzelir -> bekleyen olayların yeni süreçle teslimi (replay) denetlenir")
     sub.add_parser("rtsp")
     a = ap.parse_args(argv)
     if a.cmd == "preflight":
